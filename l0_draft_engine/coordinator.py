@@ -45,6 +45,7 @@ from .enhancement import (
     parse_multipart as parse_enhancement_multipart, read_multipart as read_enhancement_multipart,
 )
 from .inference_release import RELEASE_ID, RELEASE, RELEASE_HEADERS, RELEASE_HEADER, validate_punctuated_timing, upgrade_detail
+from .e2e_swarm import E2EModel, E2EPayload, E2EProgress, OPERATIONS as E2E_OPERATIONS, validate_result as validate_e2e_result, mount_routes as mount_e2e_routes
 
 
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
@@ -85,6 +86,9 @@ class CoordinatorSettings:
     cache_dir: Path = field(default_factory=lambda: Path.home() / ".cache" / "babel" / "timing")
     cache_max_bytes: int = 4 * 1024**3
     require_current_release: bool = False
+    e2e_model: E2EModel | None = None
+    e2e_backend_urls: tuple[str, ...] = ()
+    e2e_remote_key: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         if not self.backend_urls or any(
@@ -105,10 +109,14 @@ class CoordinatorSettings:
         if not 0 < self.cache_max_bytes <= 4 * 1024**3:
             raise ValueError("cache_max_bytes must be between 1 byte and 4 GiB")
 
+        if any(httpx.URL(url).scheme not in ("http", "https") or not httpx.URL(url).host for url in self.e2e_backend_urls):
+            raise ValueError("e2e_backend_urls must contain HTTP(S) base URLs")
     @classmethod
     def from_env(cls) -> CoordinatorSettings:
         urls = os.environ.get("COORDINATOR_BACKEND_URLS")
         defaults = cls()
+        model_file = os.environ.get("COORDINATOR_E2E_MODEL_FILE")
+        key_file = os.environ.get("COORDINATOR_E2E_KEY_FILE")
         return cls(
             require_current_release=os.environ.get("COORDINATOR_REQUIRE_CURRENT_RELEASE", "0") == "1",
             backend_urls=tuple(url.strip().rstrip("/") for url in urls.split(",") if url.strip())
@@ -124,6 +132,9 @@ class CoordinatorSettings:
             request_timeout_seconds=_positive_env("COORDINATOR_REQUEST_SECONDS", int(defaults.request_timeout_seconds)),
             cache_dir=Path(os.environ.get("COORDINATOR_CACHE_DIR", defaults.cache_dir)),
             cache_max_bytes=_positive_env("COORDINATOR_CACHE_MAX_BYTES", defaults.cache_max_bytes),
+            e2e_model=E2EModel.model_validate_json(Path(model_file).read_text()) if model_file else None,
+            e2e_backend_urls=tuple(url.strip().rstrip("/") for url in os.environ.get("COORDINATOR_E2E_BACKEND_URLS", "").split(",") if url.strip()),
+            e2e_remote_key=Path(key_file).read_text().strip() if key_file else "",
         )
 
 
@@ -146,7 +157,8 @@ class BodyLimitMiddleware:
         )
         limit = (
             WORKER_BODY_BYTES
-            if scope["path"].startswith(("/v1/workers/", "/v1/jobs/")) and not multipart_completion
+            if (scope["path"].startswith(("/v1/workers/", "/v1/jobs/"))
+                or scope["path"] in ("/v1/e2e/draft", "/v1/e2e/timing/lookup")) and not multipart_completion
             else self.max_bytes
         )
         count = 0
@@ -280,10 +292,11 @@ class RegisterBody(BaseModel):
     clientId: ClientId | None = None
     maxLeaseBytes: int = Field(default=DEFAULT_LEASE_BYTES, ge=DEFAULT_LEASE_BYTES,
                                le=WORKER_BODY_BYTES, strict=True)
-    operations: list[Literal["transcribe", "draft", "enhance"]] = Field(
-        default_factory=lambda: ["transcribe", "draft"], min_length=1, max_length=3,
+    operations: list[Literal["transcribe", "draft", "enhance", "e2e-transcribe", "e2e-draft"]] = Field(
+        default_factory=lambda: ["transcribe", "draft"], min_length=1, max_length=5,
     )
     enhancementModel: EnhancementModel | None = None
+    e2eModel: E2EModel | None = None
 
     @model_validator(mode="after")
     def consistent_capabilities(self) -> RegisterBody:
@@ -291,6 +304,11 @@ class RegisterBody(BaseModel):
             raise ValueError("worker operations must be distinct")
         if ("enhance" in self.operations) != (self.enhancementModel is not None):
             raise ValueError("enhancement operation requires exactly one model capability")
+        replacement_operations = set(self.operations) & E2E_OPERATIONS
+        if bool(replacement_operations) != (self.e2eModel is not None) or (
+            replacement_operations and replacement_operations != E2E_OPERATIONS
+        ):
+            raise ValueError("shared E2E requires its model capability and both replacement operations")
         return self
 
     @field_validator("modelRelease")
@@ -327,7 +345,7 @@ class EnhancementCompleteBody(WorkerBody):
 
 class ProgressBody(WorkerBody):
     leaseToken: str
-    progress: EnhancementProgress
+    progress: EnhancementProgress | E2EProgress
 
 def _timing_key(task_id: str, token: str) -> tuple[str, str]:
     return task_id, hashlib.sha256(token.encode()).hexdigest()
@@ -350,9 +368,13 @@ class TimingFlight:
 class TimingCache:
     """Private, on-disk LRU keyed by task ID and bearer capability digest."""
 
-    def __init__(self, directory: Path, max_bytes: int) -> None:
+    def __init__(self, directory: Path, max_bytes: int, *, response_model=TranscriptionResponse,
+                 release_id: str | None = RELEASE_ID, namespace: str = "v2") -> None:
         self.directory = directory
         self.max_bytes = max_bytes
+        self.response_model = response_model
+        self.release_id = release_id
+        self.namespace = namespace
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         # The task-only format cannot prove lanes or preprocessing; never migrate it.
         for path in directory.glob("*.json"):
@@ -362,7 +384,7 @@ class TimingCache:
 
     def _path(self, key: tuple[str, str]) -> Path:
         digest = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()
-        return self.directory / f"v2-{digest}.json"
+        return self.directory / f"{self.namespace}-{digest}.json"
 
     def get(self, task_id: str, token: str, input_digest: str | None = None) -> TranscriptionResponse | None:
         key = _timing_key(task_id, token)
@@ -375,9 +397,9 @@ class TimingCache:
             path.unlink(missing_ok=True)
             return None
         try:
-            timing = TranscriptionResponse.model_validate(record["timing"])
+            timing = self.response_model.model_validate(record["timing"])
             if (
-                record["version"] != 3 or record.get("releaseId") != RELEASE_ID
+                record["version"] != 3 or record.get("releaseId") != (self.release_id or timing.models.get("release"))
                 or record["taskId"] != task_id or timing.taskId != task_id
                 or not isinstance(record["tokenDigest"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", record["tokenDigest"])
@@ -402,7 +424,7 @@ class TimingCache:
         key = _timing_key(timing.taskId, token)
         data = json.dumps({
             "version": 3,
-            "releaseId": RELEASE_ID,
+            "releaseId": self.release_id or timing.models.get("release"),
             "taskId": timing.taskId,
             "tokenDigest": key[1],
             "inputDigest": input_digest,
@@ -452,9 +474,12 @@ class Worker:
     client_id: str | None = None
     last_poll: float | None = None
     throughput: dict[str, float] = field(default_factory=dict)
+    e2e_model: E2EModel | None = None
 
     def accepts(self, job: Job) -> bool:
         return job.operation in self.operations and (
+            job.operation not in E2E_OPERATIONS or self.e2e_model == job.payload.e2eModel
+        ) and (
             job.operation != "enhance" or (
                 self.enhancement_model == job.payload.model
                 and (not self.client_id or self.client_id != job.payload.clientId)
@@ -465,8 +490,8 @@ class Worker:
 @dataclass
 class Job:
     request_id: str
-    operation: Literal["draft", "transcribe", "enhance"]
-    payload: DraftPayload | EnhancementPayload
+    operation: Literal["draft", "transcribe", "enhance", "e2e-transcribe", "e2e-draft"]
+    payload: DraftPayload | EnhancementPayload | E2EPayload
     raw_payload: str
     paths: dict[str, Path]
     filenames: dict[str, str]
@@ -483,7 +508,7 @@ class Job:
     backend_url: str | None = None
     phase: Literal["queued", "running"] = "queued"
     owner_digest: str | None = None
-    progress: EnhancementProgress | None = None
+    progress: EnhancementProgress | E2EProgress | None = None
     output_paths: dict[str, Path] = field(default_factory=dict)
     io_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     io_task: asyncio.Task | None = None
@@ -502,7 +527,7 @@ class Job:
                 {"fieldName": track.fieldName,
                  "url": f"/v1/jobs/{self.job_id}/audio/{quote(track.fieldName, safe='')}"}
                 for track in self.payload.tracks
-            ] if self.operation in ("transcribe", "enhance") else [],
+            ] if self.operation in ("transcribe", "enhance", "e2e-transcribe") else [],
         }
 
     @cached_property
@@ -513,6 +538,8 @@ class Job:
 
     @cached_property
     def work_units(self) -> float:
+        if self.operation == "e2e-draft":
+            return float(sum(len(track["tokens"]) for track in self.payload.timing["tracks"]))
         if self.operation == "draft":
             return float(sum(len(track.tokens) for track in self.timing.tracks)) if self.timing else 0.0
         if self.operation == "enhance":
@@ -673,6 +700,8 @@ class Coordinator:
 
 
 def _validated_result(job: Job, value: dict[str, object], require_current_release: bool = False) -> DraftResponse | TranscriptionResponse:
+    if job.operation in E2E_OPERATIONS:
+        return validate_e2e_result(job, value)
     json.dumps(value, allow_nan=False)
     if job.operation == "draft":
         result = DraftResponse.model_validate(value)
@@ -938,11 +967,12 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         allow_origin_regex=ALLOWED_ORIGIN_RE,
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "Authorization", "X-Babel-Local-Engine", "X-Babel-Request-Id", RELEASE_HEADER],
+        allow_headers=["Content-Type", "Authorization", "X-Babel-Local-Engine", "X-Babel-Request-Id", "X-Babel-E2E-Release", "X-Babel-Remote-Key", RELEASE_HEADER],
         expose_headers=["Retry-After"],
         max_age=600,
     )
     service.state.coordinator = state
+    mount_e2e_routes(service, state, resolved, transport)
 
     @service.get("/v1/inference-release")
     async def inference_release():
@@ -1003,6 +1033,8 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
 
     @service.post("/v1/workers/register")
     async def register(body: RegisterBody) -> dict[str, str]:
+        if body.e2eModel is not None and body.e2eModel != resolved.e2e_model:
+            raise HTTPException(426, "coordinator is not configured for this L0 replacement model")
         state.prune()
         worker_id = str(uuid.uuid4())
         token = secrets.token_urlsafe(32)
@@ -1011,6 +1043,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             enhancement_model=body.enhancementModel,
             max_lease_bytes=body.maxLeaseBytes,
             client_id=body.clientId,
+            e2e_model=body.e2eModel,
         )
         return {"workerId": worker_id, "token": token}
 
@@ -1070,7 +1103,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         path = job.paths.get(field_name)
         if path is None:
             raise HTTPException(404, "audio field not found")
-        if job.operation == "enhance":
+        if job.operation in ("enhance", "e2e-transcribe"):
             response = EnhancementAudioResponse(
                 path, media_type="audio/wav", filename=job.filenames[field_name],
                 headers={"Cache-Control": "no-store"},
@@ -1090,8 +1123,22 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
     @service.post("/v1/jobs/{job_id}/progress")
     async def progress(job_id: str, body: ProgressBody) -> dict[str, bool]:
         job = worker_job(job_id, body, body.leaseToken)
+        if job.operation in E2E_OPERATIONS:
+            if not isinstance(body.progress, E2EProgress):
+                raise HTTPException(422, "shared E2E progress has the wrong schema")
+            if body.progress.lane is not None and body.progress.lane not in {track.lane for track in job.payload.tracks}:
+                raise HTTPException(422, "shared E2E progress belongs to a different lane")
+            previous = job.progress
+            if isinstance(previous, E2EProgress) and (
+                previous.phase, previous.model, previous.lane, previous.total
+            ) == (body.progress.phase, body.progress.model, body.progress.lane, body.progress.total) and body.progress.completed < previous.completed:
+                raise HTTPException(422, "shared E2E progress regressed")
+            job.progress = body.progress
+            return {"ok": True}
         if job.operation != "enhance":
             raise HTTPException(422, "only enhancement jobs publish this progress")
+        if not isinstance(body.progress, EnhancementProgress):
+            raise HTTPException(422, "enhancement progress has the wrong schema")
         try:
             body.progress.validate_update(job.payload, job.progress)
         except ValueError as exc:

@@ -9,7 +9,8 @@ class InferenceReleaseMiddleware:
 
     async def __call__(self, scope, receive, send):
         if (self.enforced and scope["type"] == "http" and scope["method"] != "OPTIONS"
-                and scope["path"].startswith("/v1/")):
+                and scope["path"].startswith("/v1/")
+                and not scope["path"].startswith("/v1/e2e/")):
             headers = dict(scope.get("headers", []))
             if headers.get(RELEASE_HEADER.lower().encode()) != RELEASE_ID.encode():
                 await JSONResponse(upgrade_detail(), status_code=426, headers=RELEASE_HEADERS)(scope, receive, send)

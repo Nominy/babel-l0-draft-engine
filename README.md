@@ -129,9 +129,64 @@ The extension generates a random per-task bearer capability before its first tim
 
 The coordinator writes version-2 timing cache records with no raw bearer token. On startup it deletes the old task-ID-only cache files rather than migrating records that lack lane and preprocessing identity. Existing browser capabilities remain valid, but their first lookup after this cutover returns 404 until they upload audio again.
 
-Volunteering is a separate explicit opt-in, not a consequence of selecting local transcription or remote enhancement. Current workers use protocol 3, bundle schema v3 and the enforced model release. L0 additionally needs its verified downloaded bundle; ZipEnhancer advertises its exact packaged model capability. After official services fail, an eligible volunteer downloads the two original WAVs for transcription or enhancement; a draft lease uses cached timing and completed punctuation labels without rerunning ASR. Each worker owns one lease at a time. Enhanced uploads/results are request-scoped and never enter the donor's one-pair cache. Per-offscreen client IDs prevent a requester from leasing its own enhancement. `/v1/queue/{requestId}` forwards official execution progress or reports the swarm state. Audio and lease credentials are discarded when the request ends.
+Volunteering is a separate explicit opt-in, not a consequence of selecting local transcription or remote enhancement. The registration transport retains protocol 3 and schema v3. ZipEnhancer advertises its exact packaged enhancement model; the current L0 replacement advertises separate `e2e-transcribe` and `e2e-draft` operations plus an `e2eModel` descriptor after its installed bundle passes a WebGPU test. Legacy `transcribe`/`draft` workers remain distinct and cannot lease replacement jobs. Each worker owns one lease at a time. Enhanced uploads/results are request-scoped and never enter the donor's one-pair cache. Per-offscreen client IDs prevent a requester from leasing its own enhancement. Audio and lease credentials are discarded when the request ends.
 
 Distribute the timing-first extension from the same coordinated release as the coordinator and trusted engine: run `npm run build:core` and `npm run build:zip -- --no-build` in `drafting/gold-drafting-extension` from the workspace root, then use its existing manual Chrome Web Store release workflow. Deploying the coordinator alone does not upgrade installed extensions or their volunteer protocol.
+
+### Shared-E2E L0 replacement donors
+
+Deploy `e2e_swarm.py`, the updated coordinator and release middleware together.
+Replacement support is disabled until `COORDINATOR_E2E_MODEL_FILE` names a JSON
+descriptor with these exact fields: `protocol` (`babel-shared-e2e-webgpu-v1`),
+`release`, `checkpointSha256`, `graphSha256`, `sidecarSha256`, `frontendSha256`,
+`segmentationSha256`, and `decoderSha256`. Take the release and model hashes from
+the shipped Gold `model-release.json`; the decoder digest is its
+`resources["e2e/decoder.json"]`. Registration rejects a different descriptor.
+
+Configure trusted upstreams independently of the legacy ensemble pool:
+
+```text
+COORDINATOR_E2E_MODEL_FILE=/opt/babel/shared-e2e-model.json
+COORDINATOR_E2E_BACKEND_URLS=http://127.0.0.1:28779
+COORDINATOR_E2E_KEY_FILE=/etc/babel/shared-e2e-upstream.key
+```
+
+The key file contains only the upstream service key and must be private to the
+service account. No key is sent to donors. An empty official pool permits
+swarm-only execution. Configure the coordinator before distributing new donors,
+then route the public `/v1/e2e/*` API through the coordinator rather than directly
+to an official Node service. Preserve the existing public URL and owner bearer
+header; leave legacy and enhancement routes intact.
+
+`GET /v1/e2e/capabilities` reports readiness only when an exact-compatible official
+service or idle replacement donor is available. Official capability checks happen
+before uploading audio. Confirmed official failures can fall back to a matching
+donor; a lost response to an admitted POST is reconciled by owner lookup and is
+not blindly replayed on the swarm.
+When an official service is selected, discovery preserves its actual application,
+runtime, graph and verification metadata so compatible installed clients do not
+lose provenance through the coordinator. Private-validation hosts and non-boolean
+readiness/safety flags are not admitted. Donor-only discovery does not invent an
+official application's identity; older exact-build clients may require an update
+before using replacement donors.
+
+`POST /v1/e2e/transcribe` accepts one or two declared mono Original WAVs. Donors
+verify each upload's SHA-256 and length before inference. The coordinator validates
+task/lane/model ownership, records the completed timing and uses it for
+`/v1/e2e/timing/lookup` and `/v1/e2e/draft`. Draft leases contain serialized decode
+records and optional preserved rows, never the owner's bearer token or another
+audio upload. Replacement entries use the `e2e-v2-` cache namespace and share the
+existing total LRU byte budget; preserve this private cache across restarts.
+Old direct-host-only timing is not automatically migrated—clients may need to
+recapture Original audio after the routing cutover.
+
+`/v1/e2e/queue/{requestId}` is owner-protected and reports actual donor phase,
+lane/model and completed/total counts. STOP/lease loss prevents new donor neural
+work and is observed between GPU runs and row decodes. Capability matching is not
+proof of lexical quality: rollout verification must include actual recognition.
+Exercise official-unavailable transcription **and drafting** with a real admitted
+donor, plus wrong-owner lookup rejection, before activating the public route.
+
 
 ### Idle model memory
 
