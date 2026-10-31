@@ -45,6 +45,8 @@ if env_file.is_file():
         # Values are literal: no shell evaluation, expansion, or command substitution.
         os.environ.setdefault(name, value)
 
+# This launcher serves the legacy GigaAM/SBERT stack, not the WebGPU release runtime.
+os.environ.setdefault("LOCAL_ENGINE_RUNTIME", "legacy")
 os.environ.setdefault("LOCAL_ENGINE_DEVICE", "mps")
 if os.environ["LOCAL_ENGINE_DEVICE"].strip().lower() != "mps":
     raise SystemExit("Start-Mac.sh requires LOCAL_ENGINE_DEVICE=mps; it never falls back to CPU or CUDA.")

@@ -201,10 +201,10 @@ CUDA and MPS use the same model precision policy: GigaAM is loaded with `fp16_en
 For direct Python/uvicorn launches, `LOCAL_ENGINE_DEVICE` accepts `mps`, `cuda`, or `cpu`; the default is `mps` on native Apple Silicon macOS and `cuda` elsewhere. CPU is explicit opt-in, not an automatic fallback. `Start-Mac.sh` intentionally requires `mps`; to deliberately use CPU, run the application directly, for example:
 
 ```sh
-LOCAL_ENGINE_DEVICE=cpu .venv/bin/python -m uvicorn l0_draft_engine.app:app --host 127.0.0.1 --port 8767
+LOCAL_ENGINE_RUNTIME=legacy LOCAL_ENGINE_DEVICE=cpu .venv/bin/python -m uvicorn l0_draft_engine.app:app --host 127.0.0.1 --port 8767
 ```
 
-Direct uvicorn launches do not import `.env`; export any other required settings yourself.
+Direct uvicorn launches do not import `.env`; export any other required settings yourself. Without `LOCAL_ENGINE_RUNTIME=legacy`, `Settings.from_env()` selects the WebGPU runtime; the Docker, Windows and macOS legacy launchers set it for you.
 
 ## Configuration
 

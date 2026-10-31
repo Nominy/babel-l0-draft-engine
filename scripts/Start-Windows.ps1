@@ -38,6 +38,10 @@ function Import-DotEnv {
 }
 
 Import-DotEnv (Join-Path $RepoRoot ".env")
+# This launcher serves the legacy GigaAM/SBERT stack; Start-WebGPU.ps1 serves the current release.
+if (-not $env:LOCAL_ENGINE_RUNTIME) {
+    $env:LOCAL_ENGINE_RUNTIME = "legacy"
+}
 if (-not $env:HF_HOME) {
     $env:HF_HOME = Join-Path $RepoRoot ".cache\huggingface"
 }
