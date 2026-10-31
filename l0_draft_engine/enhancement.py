@@ -108,8 +108,9 @@ class EnhancementResult(EnhancementSchema):
     tracks: list[EnhancementTrackMetadata] = Field(min_length=2, max_length=2)
 
     def validate_request(self, payload: EnhancementPayload) -> None:
-        if self.model != payload.model.id or self.modelSha256 != payload.model.sha256:
-            raise ValueError("result model must match the requested model capability")
+        # modelSha256 is the worker's own build identity; the computation contract is the model id.
+        if self.model != payload.model.id:
+            raise ValueError("result model must match the requested model")
         keys = TrackIdentity.model_fields.keys()
         for source, result in zip(payload.tracks, self.tracks, strict=True):
             if any(getattr(source, key) != getattr(result, key) for key in keys):

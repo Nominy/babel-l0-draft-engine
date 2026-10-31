@@ -261,7 +261,7 @@ async def test_official_enhancement_has_priority_over_idle_swarm_and_cleans_outp
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("failure", ["unavailable", "wrong-model", "wrong-task", "corrupt-wave", "stall"])
+@pytest.mark.parametrize("failure", ["unavailable", "other-model", "wrong-task", "corrupt-wave", "stall"])
 async def test_official_failure_enables_swarm_only_after_validation_fails(tmp_path, failure):
     calls = []
     body = payload()
@@ -269,7 +269,7 @@ async def test_official_failure_enables_swarm_only_after_validation_fails(tmp_pa
     async def backend(request):
         calls.append(request.url.path)
         if request.url.path == "/health":
-            model = {**MODEL, **({"sha256": "2" * 64} if failure == "wrong-model" else {})}
+            model = {**MODEL, **({"id": "zipenhancer-webgpu-other"} if failure == "other-model" else {})}
             return httpx.Response(200, json={"ok": True, "release": RELEASE_ID,
                                              "enhancement": {**model, "provider": "webgpu"}})
         assert request.url.path == "/v1/enhance"
@@ -289,12 +289,34 @@ async def test_official_failure_enables_swarm_only_after_validation_fails(tmp_pa
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
             worker = await register(client)
             _, pending, job = await admitted(app, client, body=body)
-            assert calls == (["/health"] if failure == "wrong-model" else ["/health", "/v1/enhance"])
+            assert calls == (["/health"] if failure == "other-model" else ["/health", "/v1/enhance"])
             assert not app.state.coordinator.backend_throughput
             leased = await lease(client, worker)
             assert (await complete(client, worker, leased, body)).status_code == 200
             assert (await pending).status_code == 200
             assert_clean(app, job)
+
+
+@pytest.mark.anyio
+async def test_official_backend_with_another_build_of_the_same_model_serves_enhancement(tmp_path):
+    # The descriptor sha256 hashes client source; another build of the same model id is compatible.
+    body = payload()
+    calls = []
+
+    async def backend(request):
+        calls.append(request.url.path)
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"ok": True, "release": RELEASE_ID,
+                                             "enhancement": {**MODEL, "sha256": "2" * 64, "provider": "webgpu"}})
+        return official_response(body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as upstream:
+        app = create_app(settings(tmp_path), client=upstream)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
+            response = await submit(client, str(uuid.uuid4()), body)
+            assert response.status_code == 200, response.text
+            assert calls == ["/health", "/v1/enhance"]
+            assert not app.state.coordinator.jobs
 
 
 @pytest.mark.anyio
@@ -332,22 +354,21 @@ async def test_stalled_official_leaves_time_for_next_enhancement_official(tmp_pa
 
 
 @pytest.mark.anyio
-async def test_exact_model_capability_and_busy_matching_worker_receive_queued_jobs(tmp_path):
+async def test_model_capability_not_build_hash_and_busy_matching_worker_receive_queued_jobs(tmp_path):
     async with environment(tmp_path) as (app, client):
         old = await register(client, model=None)
-        wrong = await register(client, model={**MODEL, "sha256": "2" * 64})
+        other_build = await register(client, model={**MODEL, "sha256": "2" * 64})
         matching = await register(client)
         first_id, first, first_job = await admitted(app, client)
         second_id, second, second_job = await admitted(app, client)
-        for worker in (old, wrong):
-            assert (await client.post("/v1/workers/lease", json=worker)).status_code == 204
-        first_lease = await lease(client, matching)
-        assert first_lease["jobId"] == first_job.job_id
-        assert (await client.post("/v1/workers/lease", json=matching)).status_code == 204
-        assert (await complete(client, matching, first_lease, payload())).status_code == 200
-        assert (await first).status_code == 200
+        assert (await client.post("/v1/workers/lease", json=old)).status_code == 204, "no model, no lease"
+        first_lease = await lease(client, other_build)
+        assert first_lease["jobId"] == first_job.job_id, "another build of the same model id is compatible"
         second_lease = await lease(client, matching)
         assert second_lease["jobId"] == second_job.job_id
+        assert (await client.post("/v1/workers/lease", json=matching)).status_code == 204, "busy workers lease nothing"
+        assert (await complete(client, other_build, first_lease, payload())).status_code == 200
+        assert (await first).status_code == 200
         assert (await complete(client, matching, second_lease, payload())).status_code == 200
         assert (await second).status_code == 200
         assert_clean(app, second_job)
@@ -425,7 +446,7 @@ def test_client_id_does_not_exclude_asr_or_draft(operation):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("candidate_state", [
-    "fast", "stale", "never-polled", "busy", "own-client", "wrong-model", "small-lease",
+    "fast", "stale", "never-polled", "busy", "own-client", "other-build", "small-lease",
     "different-operation", "unknown", "equal",
 ])
 async def test_measured_fast_worker_preference_is_compatible_and_bounded(tmp_path, candidate_state):
@@ -446,7 +467,8 @@ async def test_measured_fast_worker_preference_is_compatible_and_bounded(tmp_pat
             candidate.last_poll = None
         elif candidate_state == "busy":
             candidate.job_id = "other-job"
-        elif candidate_state == "wrong-model":
+        elif candidate_state == "other-build":
+            # Another build of the same model id is a compatible volunteer, not a different model.
             candidate.enhancement_model = candidate.enhancement_model.model_copy(update={"sha256": "2" * 64})
         elif candidate_state == "small-lease":
             candidate.max_lease_bytes = job.lease_response_bytes - 1
@@ -458,7 +480,7 @@ async def test_measured_fast_worker_preference_is_compatible_and_bounded(tmp_pat
         elif candidate_state == "equal":
             candidate.throughput = dict(current_worker.throughput)
         selected = current
-        if candidate_state == "fast":
+        if candidate_state in ("fast", "other-build"):
             assert (await client.post("/v1/workers/lease", json=current)).status_code == 204
             selected = faster
         leased = await lease(client, selected)
@@ -596,7 +618,7 @@ async def test_malformed_result_cannot_replace_originals(tmp_path, change):
         outputs = (wav(), wav())
         metadata = result(payload())
         track = metadata["tracks"][0]
-        if change == "model": metadata["modelSha256"] = "0" * 64
+        if change == "model": metadata["model"] = "zipenhancer-webgpu-other"
         elif change == "track": track["trackLabel"] = "different"
         elif change == "order": metadata["tracks"].reverse()
         elif change == "source": track["sourceSha256"] = "0" * 64

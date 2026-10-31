@@ -481,7 +481,9 @@ class Worker:
             job.operation not in E2E_OPERATIONS or self.e2e_model == job.payload.e2eModel
         ) and (
             job.operation != "enhance" or (
-                self.enhancement_model == job.payload.model
+                # Same model id (its graph is pinned by the schema); sha256 hashes client source
+                # and changes with unrelated edits, so it must not split requesters from volunteers.
+                self.enhancement_model is not None and self.enhancement_model.id == job.payload.model.id
                 and (not self.client_id or self.client_id != job.payload.clientId)
             )
         ) and job.lease_response_bytes <= self.max_lease_bytes
@@ -905,7 +907,7 @@ async def _official_enhancement_request(
             if (not isinstance(report, dict) or report.get("ok") is not True
                     or report.get("release") != RELEASE_ID or not isinstance(capability, dict)
                     or capability.get("provider") != "webgpu"
-                    or any(capability.get(key) != value for key, value in job.payload.model.model_dump().items())):
+                    or capability.get("id") != job.payload.model.id):
                 continue
         except (httpx.TransportError, asyncio.TimeoutError, ValueError):
             continue
