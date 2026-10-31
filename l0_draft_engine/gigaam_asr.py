@@ -81,10 +81,6 @@ class GigaAMRecognizer:
         self.device = device
         self._model: Any | None = None
 
-    @property
-    def loaded(self) -> bool:
-        return self._model is not None
-
     def _load(self) -> Any:
         if self._model is not None:
             return self._model

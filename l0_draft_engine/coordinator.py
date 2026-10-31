@@ -606,7 +606,7 @@ class Coordinator:
         return None
 
 
-def _validated_result(job: Job, value: dict[str, object], require_current_release: bool = False) -> DraftResponse | TranscriptionResponse:
+def _validated_result(job: Job, value: dict[str, object], require_current_release: bool) -> DraftResponse | TranscriptionResponse:
     if job.operation in E2E_OPERATIONS:
         return validate_e2e_result(job, value)
     json.dumps(value, allow_nan=False)
