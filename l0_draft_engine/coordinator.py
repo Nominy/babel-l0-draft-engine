@@ -36,8 +36,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from starlette.datastructures import UploadFile
 from starlette.responses import FileResponse, JSONResponse, Response
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 
+from .http_common import (
+    CHUNK_BYTES, BodyLimitMiddleware, BodyTooLarge, check_content_length, copy_wav_upload,
+    parse_draft_form, parse_request_id,
+)
 from .schemas import DraftOptions, DraftPayload, DraftResponse, TranscriptionResponse
 from .enhancement import (
     ClientId, EnhancementModel, EnhancementPayload, EnhancementProgress, EnhancementResponse,
@@ -48,12 +52,10 @@ from .inference_release import RELEASE_ID, RELEASE, RELEASE_HEADERS, RELEASE_HEA
 from .e2e_swarm import E2EModel, E2EPayload, E2EProgress, OPERATIONS as E2E_OPERATIONS, validate_result as validate_e2e_result, mount_routes as mount_e2e_routes
 
 
-REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 ALLOWED_ORIGIN_RE = (
     r"^(?:chrome-extension://[a-p]{32}|https://dashboard\.babel\.audio|"
     r"https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?)$"
 )
-CHUNK_BYTES = 1024 * 1024
 WORKER_BODY_BYTES = 16 * 1024 * 1024
 DEFAULT_LEASE_BYTES = 64 * 1024
 ACCESS_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
@@ -138,76 +140,19 @@ class CoordinatorSettings:
         )
 
 
-class BodyTooLarge(Exception):
-    pass
+class WorkerBodyLimitMiddleware(BodyLimitMiddleware):
+    """Bound worker JSON bodies tightly; multipart WAV completions use the request limit."""
 
-
-class BodyLimitMiddleware:
-    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
-        self.app = app
-        self.max_bytes = max_bytes
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
+    def limit(self, scope: Scope) -> int:
+        path = scope["path"]
         multipart_completion = (
-            scope["path"].startswith("/v1/jobs/") and scope["path"].endswith("/complete")
+            path.startswith("/v1/jobs/") and path.endswith("/complete")
             and dict(scope.get("headers", [])).get(b"content-type", b"").lower().startswith(b"multipart/form-data")
         )
-        limit = (
-            WORKER_BODY_BYTES
-            if (scope["path"].startswith(("/v1/workers/", "/v1/jobs/"))
-                or scope["path"] in ("/v1/e2e/draft", "/v1/e2e/timing/lookup")) and not multipart_completion
-            else self.max_bytes
-        )
-        count = 0
-        started = False
-
-        async def limited_receive() -> Message:
-            nonlocal count
-            message = await receive()
-            if message["type"] == "http.request":
-                count += len(message.get("body", b""))
-                if count > limit:
-                    raise BodyTooLarge
-            return message
-
-        async def tracking_send(message: Message) -> None:
-            nonlocal started
-            if message["type"] == "http.response.start":
-                started = True
-            await send(message)
-
-        try:
-            await self.app(scope, limited_receive, tracking_send)
-        except BodyTooLarge:
-            if started:
-                raise
-            await JSONResponse({"detail": "request exceeds size limit"}, status_code=413)(scope, receive, send)
-
-
-def _request_id(request: Request) -> str:
-    if "x-babel-request-id" not in request.headers:
-        return str(uuid.uuid4())
-    value = request.headers["x-babel-request-id"]
-    if not value or len(value) > 128 or not REQUEST_ID_RE.fullmatch(value):
-        raise HTTPException(400, "X-Babel-Request-Id must be a nonempty safe identifier of at most 128 characters")
-    return value
-
-
-def _check_length(request: Request, maximum: int) -> None:
-    raw = request.headers.get("content-length")
-    if raw is None:
-        return
-    try:
-        length = int(raw)
-    except ValueError as exc:
-        raise HTTPException(400, "invalid Content-Length") from exc
-    if length < 0:
-        raise HTTPException(400, "invalid Content-Length")
-    if length > maximum:
-        raise HTTPException(413, "request exceeds size limit")
+        if (path.startswith(("/v1/workers/", "/v1/jobs/"))
+                or path in ("/v1/e2e/draft", "/v1/e2e/timing/lookup")) and not multipart_completion:
+            return WORKER_BODY_BYTES
+        return self.max_bytes
 
 
 def _access_token(request: Request, *, required: bool = True) -> str | None:
@@ -218,59 +163,6 @@ def _access_token(request: Request, *, required: bool = True) -> str | None:
             return None
         raise HTTPException(401, "timing bearer token is required")
     return token
-
-
-def _parse_form(form: object) -> tuple[DraftPayload, str, dict[str, UploadFile]]:
-    raw_payloads: list[str] = []
-    files: dict[str, UploadFile] = {}
-    for key, value in form.multi_items():
-        if isinstance(value, UploadFile):
-            if key in files:
-                raise HTTPException(422, f"duplicate audio field: {key}")
-            files[key] = value
-        elif key == "payload" and isinstance(value, str):
-            raw_payloads.append(value)
-        else:
-            raise HTTPException(422, f"unexpected multipart field: {key}")
-    if len(raw_payloads) != 1:
-        raise HTTPException(422, "multipart request must contain exactly one payload field")
-    try:
-        payload = DraftPayload.model_validate_json(raw_payloads[0])
-    except (ValidationError, json.JSONDecodeError) as exc:
-        detail = exc.errors(include_context=False) if isinstance(exc, ValidationError) else "payload must be valid JSON"
-        raise HTTPException(422, detail) from exc
-    if len(files) != 2 or set(files) != {track.fieldName for track in payload.tracks}:
-        raise HTTPException(422, "multipart request must contain exactly the two declared audio fields")
-    return payload, raw_payloads[0], files
-
-
-async def _copy_audio(upload: UploadFile, path: Path, limit: int, max_seconds: float) -> str:
-    size = 0
-    digest = hashlib.sha256()
-    with path.open("xb") as output:
-        while chunk := await upload.read(CHUNK_BYTES):
-            size += len(chunk)
-            if size > limit:
-                raise HTTPException(413, "audio track exceeds size limit")
-            digest.update(chunk)
-            output.write(chunk)
-    if not size:
-        raise HTTPException(422, "audio track is empty")
-    try:
-        with wave.open(str(path), "rb") as audio:
-            if audio.getnchannels() != 1:
-                raise HTTPException(422, "each audio track must be mono")
-            if audio.getcomptype() != "NONE":
-                raise HTTPException(422, "audio tracks must be uncompressed WAV")
-            if audio.getnframes() <= 0 or audio.getframerate() <= 0:
-                raise HTTPException(422, "audio tracks must have positive duration")
-            if audio.getnframes() / audio.getframerate() > max_seconds:
-                raise HTTPException(413, "audio track exceeds duration limit")
-    except HTTPException:
-        raise
-    except (EOFError, OSError, wave.Error) as exc:
-        raise HTTPException(422, "each audio track must be a valid WAV file") from exc
-    return digest.hexdigest()
 
 
 class TaskBody(BaseModel):
@@ -962,7 +854,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             if owned_client:
                 await transport.aclose()
     service = FastAPI(title="Babel L0 Inference Coordinator", version="1.0.0", lifespan=lifespan)
-    service.add_middleware(BodyLimitMiddleware, max_bytes=resolved.max_request_bytes)
+    service.add_middleware(WorkerBodyLimitMiddleware, max_bytes=resolved.max_request_bytes)
     service.add_middleware(InferenceReleaseMiddleware, enforced=resolved.require_current_release)
     service.add_middleware(
         CORSMiddleware,
@@ -1157,7 +1049,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             job = authorized_job(job_id, authorization[7:])
             if job.operation != "enhance":
                 raise HTTPException(422, "multipart completion is only for enhancement")
-            _check_length(request, resolved.max_request_bytes)
+            check_content_length(request, resolved.max_request_bytes)
             # Serialize result writers with downloads and cancellation cleanup.
             async with job.io_lock:
                 authorized_job(job_id, authorization[7:])
@@ -1200,7 +1092,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                 finally:
                     job.io_task = None
             return {"ok": True}
-        _check_length(request, WORKER_BODY_BYTES)
+        check_content_length(request, WORKER_BODY_BYTES)
         try:
             body = CompleteBody.model_validate(await request.json())
         except (ValueError, ValidationError) as exc:
@@ -1268,7 +1160,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             raise HTTPException(400, "enhancement requires a UUID X-Babel-Request-Id") from exc
         if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
             raise HTTPException(415, "enhancement requires multipart originals")
-        _check_length(request, resolved.max_request_bytes)
+        check_content_length(request, resolved.max_request_bytes)
         if state.inflight >= resolved.max_inflight_requests:
             raise HTTPException(429, "too many in-flight requests", headers={"Retry-After": "5"})
         state.inflight += 1
@@ -1426,7 +1318,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         token = _access_token(request, required=False)
         if token is None:
             raise HTTPException(404, "timing not found")
-        request_id = _request_id(request)
+        request_id = parse_request_id(request)
         if state.inflight >= resolved.max_inflight_requests:
             raise HTTPException(429, "too many in-flight requests", headers={"Retry-After": "5"})
         state.inflight += 1
@@ -1460,8 +1352,8 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         if request.headers.get("x-babel-local-engine") != "1":
             raise HTTPException(403, "local proxy header is required")
         token = _access_token(request)
-        request_id = _request_id(request)
-        _check_length(request, resolved.max_request_bytes)
+        request_id = parse_request_id(request)
+        check_content_length(request, resolved.max_request_bytes)
         if state.inflight >= resolved.max_inflight_requests:
             raise HTTPException(429, "too many in-flight requests", headers={"Retry-After": "5"})
         state.inflight += 1
@@ -1477,7 +1369,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             except Exception as exc:
                 raise HTTPException(400, "invalid multipart request") from exc
             uploads = [value for _, value in form.multi_items() if isinstance(value, UploadFile)]
-            payload, raw_payload, files = _parse_form(form)
+            payload, raw_payload, files = parse_draft_form(form)
             with tempfile.TemporaryDirectory(prefix="babel-coordinator-") as temporary:
                 paths: dict[str, Path] = {}
                 filenames: dict[str, str] = {}
@@ -1486,7 +1378,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                 for index, track in enumerate(payload.tracks):
                     upload = files[track.fieldName]
                     path = Path(temporary) / f"track-{index}.wav"
-                    audio_digests.append(await _copy_audio(
+                    audio_digests.append(await copy_wav_upload(
                         upload, path, resolved.max_track_bytes, resolved.max_audio_seconds
                     ))
                     await upload.close()

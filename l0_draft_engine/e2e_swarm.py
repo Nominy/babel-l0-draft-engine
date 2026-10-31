@@ -16,6 +16,7 @@ from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.datastructures import UploadFile
 
+from .http_common import check_content_length, copy_wav_upload, parse_request_id
 from .schemas import (DraftOptions, DraftPayload, DraftResponse, DraftRow, TrackSpec,
                       TranscriptionResponse, TranscriptionTrack)
 
@@ -169,7 +170,7 @@ def validate_result(job, value: dict) -> E2ETiming | E2EDraft:
 
 def mount_routes(service, state, settings, transport):
     # Imported after coordinator classes exist; the replacement uses the same lease registry.
-    from .coordinator import Job, TimingCache, _access_token, _request_id, _copy_audio, _check_length
+    from .coordinator import Job, TimingCache, _access_token
 
     cache = TimingCache(settings.cache_dir, settings.cache_max_bytes,
                         response_model=E2ETiming, release_id=None, namespace="e2e-v2")
@@ -353,7 +354,7 @@ def mount_routes(service, state, settings, transport):
                                  timing=timing.model_dump(exclude={"accessToken"}), options=body.options)
         except (ValueError, KeyError) as exc:
             raise HTTPException(422, "invalid shared E2E draft request") from exc
-        job = Job(_request_id(request), "e2e-draft", payload, "", {}, {}, {},
+        job = Job(parse_request_id(request), "e2e-draft", payload, "", {}, {}, {},
                   asyncio.get_running_loop().create_future(), owner_digest=hashlib.sha256(token.encode()).hexdigest())
         state.inflight += 1
         try:
@@ -365,8 +366,8 @@ def mount_routes(service, state, settings, transport):
     @service.post("/v1/e2e/transcribe")
     async def transcribe(request: Request):
         model, token = admitted(request), _access_token(request)
-        request_id = _request_id(request)
-        _check_length(request, settings.max_request_bytes)
+        request_id = parse_request_id(request)
+        check_content_length(request, settings.max_request_bytes)
         if state.inflight >= settings.max_inflight_requests:
             raise HTTPException(429, "too many in-flight requests")
         state.inflight += 1
@@ -389,7 +390,7 @@ def mount_routes(service, state, settings, transport):
                         if not isinstance(file, UploadFile):
                             raise HTTPException(422, "Original audio must be a file")
                         destination = Path(directory) / f"original-{index}.wav"
-                        digest = await _copy_audio(file, destination, settings.max_track_bytes, settings.max_audio_seconds)
+                        digest = await copy_wav_upload(file, destination, settings.max_track_bytes, settings.max_audio_seconds)
                         paths[track.fieldName] = destination
                         tracks.append(E2ETrackSpec(**track.model_dump(), sourceSha256=digest, bytes=destination.stat().st_size))
                 finally:

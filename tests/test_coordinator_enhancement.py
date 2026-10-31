@@ -17,7 +17,8 @@ import pytest
 from starlette.requests import Request
 
 from l0_draft_engine import coordinator as coordinator_module
-from l0_draft_engine.coordinator import BodyLimitMiddleware, BodyTooLarge, CoordinatorSettings, create_app
+from l0_draft_engine.coordinator import CoordinatorSettings, WorkerBodyLimitMiddleware, create_app
+from l0_draft_engine.http_common import BodyTooLarge
 from l0_draft_engine.enhancement import MODEL_ID, SOURCE_GRAPH_SHA256, read_multipart
 from l0_draft_engine.inference_release import RELEASE_HEADERS, RELEASE_ID
 
@@ -783,7 +784,7 @@ async def test_multipart_completion_uses_binary_body_limit_not_json_worker_limit
         await receive()
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok"})
-    limited = BodyLimitMiddleware(app, max_bytes=64)
+    limited = WorkerBodyLimitMiddleware(app, max_bytes=64)
     for path, content_type, size, expected in (
         ("/v1/jobs/job/complete", b"multipart/form-data; boundary=test", 32, 200),
         ("/v1/jobs/job/complete", b"application/json", 32, 413),
