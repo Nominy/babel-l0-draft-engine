@@ -9,4 +9,3 @@ transformers>=4.48,<6
 safetensors>=0.4,<1
 soundfile>=0.12,<1
 numpy>=2,<3
-audioop-lts>=0.2.1; python_version >= "3.13"

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import audioop
 import hashlib
 import math
 import os
@@ -11,6 +10,8 @@ import wave
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+import numpy as np
 
 
 ROW_NAMESPACE = uuid.UUID("d2f99f29-0f5b-5d53-b3c8-f30795876b91")
@@ -184,15 +185,14 @@ def _percentile(values: Sequence[float], percentile: float) -> float:
 
 def _frame_dbfs(pcm: bytes, sample_rate: int, frame_ms: int) -> tuple[list[float], int]:
     frame_samples = max(1, round(sample_rate * frame_ms / 1000))
-    frame_bytes = frame_samples * 2
-    values: list[float] = []
-    for offset in range(0, len(pcm), frame_bytes):
-        frame = pcm[offset : min(len(pcm), offset + frame_bytes)]
-        if not frame:
-            break
-        rms = audioop.rms(frame, 2)
-        values.append(20.0 * math.log10(max(rms, 1) / 32768.0))
-    return values, frame_samples
+    squares = np.frombuffer(pcm, dtype="<i2").astype(np.int64) ** 2
+    if not len(squares):
+        return [], frame_samples
+    starts = np.arange(0, len(squares), frame_samples)
+    counts = np.minimum(frame_samples, len(squares) - starts)
+    # Exact integer sums, then the truncated sqrt(mean square) of the former audioop.rms.
+    rms = np.floor(np.sqrt(np.add.reduceat(squares, starts) / counts))
+    return [20.0 * math.log10(max(int(value), 1) / 32768.0) for value in rms], frame_samples
 
 
 def _runs(values: Sequence[bool], target: bool) -> Iterable[tuple[int, int]]:

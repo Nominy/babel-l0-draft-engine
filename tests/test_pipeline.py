@@ -9,6 +9,7 @@ import pytest
 from l0_draft_engine.pipeline import (
     AudioTrack,
     SegmentationConfig,
+    _frame_dbfs,
     prepare_track,
     segment_track,
 )
@@ -69,6 +70,21 @@ def test_s2_ignores_short_noise_impulses_on_denoised_lane() -> None:
 
     assert coarse == []
     assert diagnostics["active_fraction"] == 0.0
+
+
+def test_frame_dbfs_matches_truncated_integer_rms_including_partial_frame() -> None:
+    samples = array("h", [-32768, 32767, 0, 1, -1, 2, 3, 12_345, -23_456, 7, 5, -5, 32767])
+
+    def reference(frame: array) -> float:
+        rms = int(math.sqrt(sum(sample * sample for sample in frame) / len(frame)))
+        return 20.0 * math.log10(max(rms, 1) / 32768.0)
+
+    values, frame_samples = _frame_dbfs(samples.tobytes(), SAMPLE_RATE, 4)
+
+    assert frame_samples == 4
+    assert len(values) == 4
+    assert values == [reference(samples[start : start + 4]) for start in range(0, len(samples), 4)]
+    assert _frame_dbfs(array("h", [0] * 10).tobytes(), SAMPLE_RATE, 10) == ([20.0 * math.log10(1 / 32768.0)], 10)
 
 
 @pytest.mark.parametrize("mode", ["raw", "afftdn"])
