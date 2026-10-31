@@ -24,7 +24,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from .config import Settings
 from .engine import DraftEngine, DraftInputError, ModelUnavailableError
 from .browser_engine import BrowserDraftEngine
-from .inference_release import RELEASE_ID, RELEASE_HEADER, RELEASE_HEADERS, upgrade_detail
+from .inference_release import RELEASE_HEADER
 from .inference_queue import DuplicateRequestIdError, InferenceQueue
 from .schemas import DraftPayload, DraftResponse, DraftTimingRequest, TranscriptionResponse
 from .enhancement import (

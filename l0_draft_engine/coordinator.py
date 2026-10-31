@@ -44,7 +44,7 @@ from .enhancement import (
     EnhancementResult, PAYLOAD_BYTES, copy_audio as copy_enhancement_audio,
     parse_multipart as parse_enhancement_multipart, read_multipart as read_enhancement_multipart,
 )
-from .inference_release import RELEASE_ID, RELEASE, RELEASE_HEADERS, RELEASE_HEADER, validate_punctuated_timing, upgrade_detail
+from .inference_release import RELEASE_ID, RELEASE, RELEASE_HEADERS, RELEASE_HEADER, validate_punctuated_timing
 from .e2e_swarm import E2EModel, E2EPayload, E2EProgress, OPERATIONS as E2E_OPERATIONS, validate_result as validate_e2e_result, mount_routes as mount_e2e_routes
 
 

@@ -7,7 +7,6 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import re
 import tempfile
 import time
 from typing import Literal
@@ -16,12 +15,10 @@ import httpx
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.datastructures import UploadFile
-from starlette.responses import JSONResponse
 
 from .schemas import (DraftOptions, DraftPayload, DraftResponse, DraftRow, TrackSpec,
                       TranscriptionResponse, TranscriptionTrack)
 
-PROTOCOL = "babel-shared-e2e-webgpu-v1"
 OPERATIONS = frozenset(("e2e-transcribe", "e2e-draft"))
 SHA = r"^[a-f0-9]{64}$"
 
@@ -172,7 +169,7 @@ def validate_result(job, value: dict) -> E2ETiming | E2EDraft:
 
 def mount_routes(service, state, settings, transport):
     # Imported after coordinator classes exist; the replacement uses the same lease registry.
-    from .coordinator import Job, TimingCache, _access_token, _request_id, _copy_audio, _check_length, WORKER_BODY_BYTES
+    from .coordinator import Job, TimingCache, _access_token, _request_id, _copy_audio, _check_length
 
     cache = TimingCache(settings.cache_dir, settings.cache_max_bytes,
                         response_model=E2ETiming, release_id=None, namespace="e2e-v2")

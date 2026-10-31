@@ -1,6 +1,5 @@
 import asyncio
 from contextlib import asynccontextmanager
-import copy
 import json
 import struct
 
