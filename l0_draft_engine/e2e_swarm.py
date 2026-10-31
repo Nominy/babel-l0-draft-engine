@@ -170,7 +170,7 @@ def validate_result(job, value: dict) -> E2ETiming | E2EDraft:
 
 def mount_routes(service, state, settings, transport):
     # Imported after coordinator classes exist; the replacement uses the same lease registry.
-    from .coordinator import Job, TimingCache, _access_token
+    from .coordinator import Job, TimingCache, _access_token, _timing_key
 
     cache = TimingCache(settings.cache_dir, settings.cache_max_bytes,
                         response_model=E2ETiming, release_id=None, namespace="e2e-v2")
@@ -271,11 +271,8 @@ def mount_routes(service, state, settings, transport):
             result = await official(job, token, state.official_deadline(deadline))
             if result is not None:
                 return result
-            state.queue_for_swarm(job)
             try:
-                await asyncio.wait_for(job.leased.wait(), min(settings.queue_seconds, max(0, deadline-time.monotonic())))
-                remaining = min(max(0, (job.lease_deadline or 0)-time.monotonic()), max(0, deadline-time.monotonic()))
-                result = await asyncio.wait_for(asyncio.shield(job.result), remaining)
+                result = await state.swarm_result(job, deadline)
             except asyncio.TimeoutError:
                 result = None
             if result is None:
@@ -402,7 +399,7 @@ def mount_routes(service, state, settings, transport):
                     return cached.model_dump(exclude_none=True)
                 if cache.exists(payload.taskId, token):
                     raise HTTPException(409, "task belongs to different Original input or model")
-                key = (payload.taskId, hashlib.sha256(token.encode()).hexdigest())
+                key = _timing_key(payload.taskId, token)
                 if key in flights:
                     existing, future = flights[key]
                     if existing != identity:

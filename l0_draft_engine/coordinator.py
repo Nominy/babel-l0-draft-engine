@@ -535,6 +535,19 @@ class Coordinator:
         job.phase = "queued"
         self.waiting.append(job.job_id)
 
+    async def swarm_result(self, job: Job, deadline: float) -> object:
+        """Queue for volunteers and await the outcome (None on failure); asyncio.TimeoutError
+        when no volunteer leases within queue_seconds or the lease/request deadline passes."""
+        self.queue_for_swarm(job)
+        await asyncio.wait_for(job.leased.wait(), timeout=min(
+            self.settings.queue_seconds, max(0, deadline - time.monotonic()),
+        ))
+        remaining = min(
+            max(0, (job.lease_deadline or 0) - time.monotonic()),
+            max(0, deadline - time.monotonic()),
+        )
+        return await asyncio.wait_for(asyncio.shield(job.result), timeout=remaining)
+
     def release(self, job: Job) -> None:
         worker = self.workers.get(job.worker_id or "")
         if worker is not None and worker.job_id == job.job_id:
@@ -1115,16 +1128,12 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             job.result.set_result(result)
         return {"ok": True}
 
-    async def wait_for_enhancement(job: Job, deadline: float) -> EnhancementResult:
+    async def run_enhancement(job: Job, deadline: float) -> EnhancementResult:
+        result = await _official_enhancement_request(state, job, state.official_deadline(deadline))
+        if result is not None:
+            return result
         try:
-            await asyncio.wait_for(job.leased.wait(), timeout=min(
-                resolved.queue_seconds, max(0, deadline - time.monotonic()),
-            ))
-            remaining = min(
-                max(0, (job.lease_deadline or 0) - time.monotonic()),
-                max(0, deadline - time.monotonic()),
-            )
-            result = await asyncio.wait_for(asyncio.shield(job.result), timeout=remaining)
+            result = await state.swarm_result(job, deadline)
         except asyncio.TimeoutError as exc:
             raise HTTPException(
                 503, "No matching WebGPU volunteer completed enhancement in time. Originals are unchanged; try again later.",
@@ -1132,13 +1141,6 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         if not isinstance(result, EnhancementResult):
             raise HTTPException(503, "The WebGPU volunteer could not enhance this pair. Originals are unchanged.")
         return result
-
-    async def run_enhancement(job: Job, deadline: float) -> EnhancementResult:
-        result = await _official_enhancement_request(state, job, state.official_deadline(deadline))
-        if result is not None:
-            return result
-        state.queue_for_swarm(job)
-        return await wait_for_enhancement(job, deadline)
 
     async def owner_disconnect(request: Request) -> None:
         while True:
@@ -1261,16 +1263,8 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                 responded = True
                 return response
             if state.idle_capacity(job):
-                state.queue_for_swarm(job)
                 try:
-                    await asyncio.wait_for(job.leased.wait(), timeout=min(
-                        resolved.queue_seconds, max(0, deadline - time.monotonic())
-                    ))
-                    remaining = min(
-                        max(0, (job.lease_deadline or 0) - time.monotonic()),
-                        max(0, deadline - time.monotonic()),
-                    )
-                    result = await asyncio.wait_for(asyncio.shield(job.result), timeout=remaining)
+                    result = await state.swarm_result(job, deadline)
                 except asyncio.TimeoutError:
                     result = None
                 if result is not None:
