@@ -293,9 +293,12 @@ async def test_capabilities_transcribe_same_task_independently(first_completed: 
         assert (await draft(client, "unauthorized", token=OTHER_TOKEN)).status_code == 404
         second = asyncio.create_task(submit(client, "transcribe", "second-capability", token=OTHER_TOKEN))
         await wait_for_status(client, "second-capability")
-        second_lease = (await client.post("/v1/workers/lease", json=second_worker)).json()
+        # Once the first worker finished a job it may hold a throughput score (only when the
+        # lease outlasted the monotonic clock tick), and the coordinator then routes to it.
+        second_holder = first_worker if first_completed else second_worker
+        second_lease = (await client.post("/v1/workers/lease", json=second_holder)).json()
         assert (await client.post(f"/v1/jobs/{second_lease['jobId']}/complete", json={
-            **second_worker, "leaseToken": second_lease["leaseToken"], "result": second_result,
+            **second_holder, "leaseToken": second_lease["leaseToken"], "result": second_result,
         })).status_code == 200
         assert (await second).json() == expected[OTHER_TOKEN]
 
