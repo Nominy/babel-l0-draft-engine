@@ -293,8 +293,8 @@ async def test_capabilities_transcribe_same_task_independently(first_completed: 
         assert (await draft(client, "unauthorized", token=OTHER_TOKEN)).status_code == 404
         second = asyncio.create_task(submit(client, "transcribe", "second-capability", token=OTHER_TOKEN))
         await wait_for_status(client, "second-capability")
-        # Once the first worker finished a job it may hold a throughput score (only when the
-        # lease outlasted the monotonic clock tick), and the coordinator then routes to it.
+        # Once the first worker finished a job it holds a throughput score, so the
+        # coordinator routes the next job to it rather than to the unmeasured worker.
         second_holder = first_worker if first_completed else second_worker
         second_lease = (await client.post("/v1/workers/lease", json=second_holder)).json()
         assert (await client.post(f"/v1/jobs/{second_lease['jobId']}/complete", json={
@@ -453,7 +453,8 @@ async def test_official_draft_precedes_idle_swarm(monkeypatch) -> None:
     started, release = asyncio.Event(), asyncio.Event()
     calls = []
     clock = [time.monotonic()]
-    monkeypatch.setattr(coordinator_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(coordinator_module, "time",
+                        SimpleNamespace(monotonic=lambda: clock[0], perf_counter=lambda: clock[0]))
 
     async def backend(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)

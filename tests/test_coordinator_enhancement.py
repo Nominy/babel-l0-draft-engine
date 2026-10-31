@@ -218,7 +218,8 @@ def official_response(body, outputs=None, *, wrong_task=False):
 @pytest.mark.anyio
 async def test_official_enhancement_has_priority_over_idle_swarm_and_cleans_outputs(tmp_path, monkeypatch):
     clock = [time.monotonic()]
-    monkeypatch.setattr(coordinator_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(coordinator_module, "time",
+                        SimpleNamespace(monotonic=lambda: clock[0], perf_counter=lambda: clock[0]))
     entered, finish = asyncio.Event(), asyncio.Event()
     body = payload()
     changed = bytearray(wav())
@@ -511,9 +512,24 @@ async def test_throughput_ewma_and_official_order_are_per_operation(tmp_path):
         assert state.ordered_backends("enhance", urls) == list(reversed(urls))
         assert state.ordered_backends("transcribe", urls) == list(urls)
         leased = await lease(client, worker)
-        job.lease_started -= 1.0
         assert (await complete(client, worker, leased, payload())).status_code == 200
         assert state.workers[worker["workerId"]].throughput["enhance"] > 0
+        assert (await pending).status_code == 200
+        assert_clean(app, job)
+
+
+@pytest.mark.anyio
+async def test_fast_lease_records_throughput_with_a_coarse_monotonic_clock(tmp_path, monkeypatch):
+    # Windows time.monotonic() advances in ~15.6 ms ticks; a fast lease must not measure 0 s.
+    frozen = time.monotonic()
+    monkeypatch.setattr(coordinator_module, "time",
+                        SimpleNamespace(monotonic=lambda: frozen, perf_counter=time.perf_counter))
+    async with environment(tmp_path) as (app, client):
+        worker = await register(client)
+        _, pending, job = await admitted(app, client)
+        leased = await lease(client, worker)
+        assert (await complete(client, worker, leased, payload())).status_code == 200
+        assert app.state.coordinator.workers[worker["workerId"]].throughput["enhance"] > 0
         assert (await pending).status_code == 200
         assert_clean(app, job)
 

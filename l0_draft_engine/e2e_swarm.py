@@ -224,7 +224,7 @@ def mount_routes(service, state, settings, transport):
             if remaining <= 0:
                 return None
             job.backend_url = base
-            started = time.monotonic()
+            started = time.perf_counter()
             try:
                 async with asyncio.timeout(remaining):
                     if job.operation == "e2e-transcribe":
@@ -243,7 +243,7 @@ def mount_routes(service, state, settings, transport):
                             headers=headers(job.payload.e2eModel, token, job.request_id), timeout=remaining)
                 if response.is_success:
                     result = validate_result(job, response.json())
-                    state.record_backend_success(job, base, time.monotonic() - started)
+                    state.record_backend_success(job, base, time.perf_counter() - started)
                     return result
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 continue

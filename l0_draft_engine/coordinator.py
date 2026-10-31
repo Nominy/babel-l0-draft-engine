@@ -616,7 +616,7 @@ class Coordinator:
     def record_worker_success(self, job: Job) -> None:
         worker = self.workers.get(job.worker_id or "")
         if worker is not None and job.lease_started is not None:
-            self.record_throughput(worker.throughput, job, time.monotonic() - job.lease_started)
+            self.record_throughput(worker.throughput, job, time.perf_counter() - job.lease_started)
 
     def ordered_backends(self, operation: str, urls: tuple[str, ...]) -> list[str]:
         return sorted(urls, key=lambda base: self.backend_throughput.get(base, {}).get(operation, 0.0),
@@ -746,7 +746,7 @@ async def _backend_request(coordinator: Coordinator, job: Job, deadline: float) 
             break
         timeout = min(coordinator.settings.backend_timeout_seconds, remaining)
         job.backend_url = base
-        started = time.monotonic()
+        started = time.perf_counter()
         try:
             if job.operation == "draft":
                 if job.timing is None:
@@ -794,7 +794,7 @@ async def _backend_request(coordinator: Coordinator, job: Job, deadline: float) 
             except (ValueError, ValidationError, TypeError):
                 last_failure = httpx.Response(502, json={"detail": "trusted inference result is invalid"})
                 continue
-            coordinator.record_backend_success(job, base, time.monotonic() - started)
+            coordinator.record_backend_success(job, base, time.perf_counter() - started)
         headers = {}
         if "retry-after" in upstream.headers:
             headers["Retry-After"] = upstream.headers["retry-after"]
@@ -915,7 +915,7 @@ async def _official_enhancement_request(
         if remaining <= 0:
             continue
         job.backend_url = base
-        started = time.monotonic()
+        started = time.perf_counter()
         try:
             async with asyncio.timeout(remaining):
                 with ExitStack() as streams:
@@ -940,7 +940,7 @@ async def _official_enhancement_request(
                             result = await _receive_official_enhancement(response, job, coordinator.settings)
                         except (HTTPException, ValueError, TypeError, ValidationError):
                             continue
-                        coordinator.record_backend_success(job, base, time.monotonic() - started)
+                        coordinator.record_backend_success(job, base, time.perf_counter() - started)
                         return result
         except (httpx.TransportError, asyncio.TimeoutError):
             continue
@@ -1068,7 +1068,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             job.worker_id = body.workerId
             job.lease_token = secrets.token_urlsafe(32)
             job.lease_deadline = time.monotonic() + resolved.lease_seconds
-            job.lease_started = time.monotonic()
+            job.lease_started = time.perf_counter()
             job.phase = "running"
             job.leased.set()
             return JSONResponse(job.lease_payload(job.lease_token))
