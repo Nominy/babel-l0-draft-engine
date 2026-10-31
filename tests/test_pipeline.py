@@ -37,11 +37,9 @@ def pcm(*runs: tuple[int, int]) -> bytes:
 def track_for(audio: bytes) -> AudioTrack:
     return AudioTrack(
         lane="speaker-1",
-        source_path="source.wav",
         derived_path="denoised.wav",
         sample_rate=SAMPLE_RATE,
         frame_count=len(audio) // 2,
-        source_sha256="source",
         pcm_sha256="denoised",
     )
 

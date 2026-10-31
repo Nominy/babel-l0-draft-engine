@@ -44,7 +44,6 @@ def apply_boundary_labels(
     words: Sequence[str],
     labels: Sequence[str],
     *,
-    capitalize: bool = True,
     sentence_start: bool = True,
 ) -> tuple[str, bool]:
     """Apply boundary labels without inserting, deleting, reordering, or rewriting words."""
@@ -63,9 +62,7 @@ def apply_boundary_labels(
         punctuation = PUNCTUATION_BY_LABEL.get(label)
         if punctuation is None:
             raise ProductionTextError(f"unsupported punctuation label: {label}")
-        displayed = (
-            capitalize_token(word) if capitalize and next_sentence_start else word
-        )
+        displayed = capitalize_token(word) if next_sentence_start else word
         displayed_words.append(displayed)
         separator = ""
         if output:

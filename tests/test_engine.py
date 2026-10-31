@@ -155,11 +155,9 @@ def fake_prepare(lane: str, source: Path, derived_dir: Path, mode: str):
         audio.writeframes(pcm)
     track = AudioTrack(
         lane=lane,
-        source_path=str(source),
         derived_path=str(derived_path),
         sample_rate=16_000,
         frame_count=frame_count,
-        source_sha256=f"source-{lane}",
         pcm_sha256=hashlib.sha256(pcm).hexdigest(),
     )
     return track, pcm
@@ -169,7 +167,6 @@ def fake_segment(track: AudioTrack, pcm: bytes, config):
     segment = Segment(
         id=f"{track.lane}-s2",
         lane=track.lane,
-        stage="S2",
         start_sample=0,
         end_sample=track.frame_count,
         sample_rate=track.sample_rate,
@@ -253,7 +250,6 @@ def test_s2_range_is_the_model_input_and_one_babel_row() -> None:
         segment = Segment(
             id=f"{track.lane}-window",
             lane=track.lane,
-            stage="S2",
             start_sample=16_000,
             end_sample=48_000,
             sample_rate=track.sample_rate,

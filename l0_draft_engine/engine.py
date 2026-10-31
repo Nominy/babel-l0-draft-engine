@@ -391,7 +391,6 @@ class DraftEngine:
                 segment = Segment(
                     id=row.rowId,
                     lane=lane,
-                    stage="preserve",
                     start_sample=start_sample,
                     end_sample=end_sample,
                     sample_rate=sample_rate,
@@ -518,8 +517,6 @@ class DraftEngine:
                 coarse_by_lane[lane] = coarse
                 diagnostics[lane] = lane_diagnostics
                 del pcm, segmentation_pcm
-        except DraftInputError:
-            raise
         except L0EngineError as exc:
             raise DraftInputError(str(exc)) from exc
         return preprocessing, expected_lanes, tracks, coarse_by_lane, diagnostics
@@ -631,16 +628,15 @@ class DraftEngine:
         )
         tracks = {
             track.lane: AudioTrack(
-                lane=track.lane, source_path="", derived_path="",
-                sample_rate=track.sampleRate, frame_count=0,
-                source_sha256="", pcm_sha256=track.pcmSha256,
+                lane=track.lane, derived_path="", sample_rate=track.sampleRate,
+                frame_count=0, pcm_sha256=track.pcmSha256,
             )
             for track in timing.tracks
         }
         segments = {
             track.lane: [
                 Segment(
-                    id=segment.id, lane=track.lane, stage="s2",
+                    id=segment.id, lane=track.lane,
                     start_sample=segment.startSample, end_sample=segment.endSample,
                     sample_rate=segment.sampleRate,
                 )

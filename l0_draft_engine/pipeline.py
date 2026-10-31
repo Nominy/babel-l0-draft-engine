@@ -23,11 +23,9 @@ class EngineError(RuntimeError):
 @dataclass(frozen=True)
 class AudioTrack:
     lane: str
-    source_path: str
     derived_path: str
     sample_rate: int
     frame_count: int
-    source_sha256: str
     pcm_sha256: str
 
 
@@ -35,7 +33,6 @@ class AudioTrack:
 class Segment:
     id: str
     lane: str
-    stage: str
     start_sample: int
     end_sample: int
     sample_rate: int
@@ -159,11 +156,9 @@ def prepare_track(lane: str, source: Path, derived_dir: Path, mode: str) -> tupl
     return (
         AudioTrack(
             lane=lane,
-            source_path=str(source.resolve()),
             derived_path=str(derived.resolve()),
             sample_rate=sample_rate,
             frame_count=frame_count,
-            source_sha256=source_hash,
             pcm_sha256=pcm_hash,
         ),
         pcm,
@@ -218,23 +213,11 @@ def _smooth_activity(activity: list[bool], bridge_frames: int, minimum_frames: i
     return result
 
 
-def _segment_id(lane: str, stage: str, start: int, end: int) -> str:
-    identity = f"{lane}|{stage}|{start}|{end}|"
-    return str(uuid.uuid5(ROW_NAMESPACE, identity))
-
-
-def _make_segment(
-    lane: str,
-    stage: str,
-    start: int,
-    end: int,
-    sample_rate: int,
-) -> Segment:
+def _make_s2_segment(lane: str, start: int, end: int, sample_rate: int) -> Segment:
     if start < 0 or end <= start:
-        raise EngineError(f"invalid {stage} segment {lane} {start}:{end}")
-    return Segment(_segment_id(lane, stage, start, end), lane, stage, start, end, sample_rate)
-
-
+        raise EngineError(f"invalid S2 segment {lane} {start}:{end}")
+    segment_id = str(uuid.uuid5(ROW_NAMESPACE, f"{lane}|S2|{start}|{end}|"))
+    return Segment(segment_id, lane, start, end, sample_rate)
 
 
 def segment_track(
@@ -311,7 +294,7 @@ def segment_track(
         coarse_ranges.append((start, end))
 
     coarse = [
-        _make_segment(track.lane, "S2", start, end, track.sample_rate)
+        _make_s2_segment(track.lane, start, end, track.sample_rate)
         for start, end in coarse_ranges
     ]
     diagnostics = {
