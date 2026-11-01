@@ -45,15 +45,18 @@ def timing(task="task"):
 
 
 @asynccontextmanager
-async def environment(tmp_path, handler=None):
+async def environment(tmp_path, handler=None, queue_seconds=60):
     def unavailable(request):
         assert request.url.path == "/v1/e2e/capabilities", "incompatible service received an upload"
         return httpx.Response(502)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler or unavailable)) as upstream:
+        # Volunteer requests run in-process on the test's own task, and a lease that expires mid-download
+        # makes the coordinator cancel that task. Queue and lease budgets therefore sit far beyond a loaded
+        # host (a 2s lease was reached); only tests about a never-leased queue shorten queue_seconds.
         app = create_app(CoordinatorSettings(backend_urls=("http://legacy",), e2e_backend_urls=("http://official",),
             e2e_model=MODEL, cache_dir=tmp_path, require_current_release=True,
-            max_track_bytes=4096, max_request_bytes=12000, queue_seconds=1, lease_seconds=2,
-            request_timeout_seconds=5), client=upstream)
+            max_track_bytes=4096, max_request_bytes=12000, queue_seconds=queue_seconds, lease_seconds=60,
+            request_timeout_seconds=180), client=upstream)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
             yield app, client
 
@@ -223,6 +226,6 @@ async def test_unadmitted_official_reports_never_receive_original_audio(tmp_path
     def official(request):
         assert request.url.path.endswith("/capabilities"), "unadmitted host received Original audio"
         return httpx.Response(200, json={**MODEL.capability(), **invalid})
-    async with environment(tmp_path, official) as (_, client):
+    async with environment(tmp_path, official, queue_seconds=1) as (_, client):
         assert (await client.get("/v1/e2e/capabilities")).status_code == 503
         assert (await upload(client)).status_code == 503
