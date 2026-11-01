@@ -73,6 +73,13 @@ def _positive_env(name: str, default: int) -> int:
     return value
 
 
+def _flag_env(name: str) -> bool:
+    raw = os.environ.get(name, "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1")
+    return raw == "1"
+
+
 def _env_urls(raw: str) -> tuple[str, ...]:
     return tuple(url.strip().rstrip("/") for url in raw.split(",") if url.strip())
 
@@ -144,7 +151,7 @@ class CoordinatorSettings:
         model_file = os.environ.get("COORDINATOR_E2E_MODEL_FILE")
         key_file = os.environ.get("COORDINATOR_E2E_KEY_FILE")
         return cls(
-            require_current_release=os.environ.get("COORDINATOR_REQUIRE_CURRENT_RELEASE", "0") == "1",
+            require_current_release=_flag_env("COORDINATOR_REQUIRE_CURRENT_RELEASE"),
             backend_urls=_env_urls(urls) if urls is not None else defaults.backend_urls,
             **{name: _positive_env(env, int(getattr(defaults, name))) for name, env in POSITIVE_ENV.items()},
             cache_dir=Path(os.environ.get("COORDINATOR_CACHE_DIR", defaults.cache_dir)),
@@ -318,6 +325,10 @@ class TimingCache:
         for path in directory.glob("*.json"):
             if re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
                 path.unlink(missing_ok=True)
+        # One process owns the directory: a .timing-* file is a write interrupted before its
+        # rename, invisible to the byte budget and never completed.
+        for path in directory.glob(".timing-*"):
+            path.unlink(missing_ok=True)
         self._rotate()
 
     def _path(self, key: tuple[str, str]) -> Path:
@@ -382,18 +393,21 @@ class TimingCache:
                 temporary_path.unlink(missing_ok=True)
                 raise
         try:
-            os.replace(temporary_path, self._path(key))
-            self._rotate()
+            target = self._path(key)
+            os.replace(temporary_path, target)
+            self._rotate(keep=target)
         finally:
             temporary_path.unlink(missing_ok=True)
 
     def exists(self, task_id: str, token: str) -> bool:
         return self._path(_timing_key(task_id, token)).exists()
 
-    def _rotate(self) -> None:
+    def _rotate(self, keep: Path | None = None) -> None:
+        # Evict the record just written last: an older record can carry an equal or later
+        # mtime (coarse timestamps, clock steps). It fits alone; put() bounds its size.
         entries = sorted(
             ((path, path.stat()) for path in self.directory.glob("*.json") if path.is_file()),
-            key=lambda entry: entry[1].st_mtime_ns,
+            key=lambda entry: (entry[0] == keep, entry[1].st_mtime_ns),
         )
         total = sum(stat.st_size for _, stat in entries)
         for path, stat in entries:

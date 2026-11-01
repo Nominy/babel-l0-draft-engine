@@ -124,3 +124,35 @@ def test_model_idle_timeout_rejects_invalid_environment_values(
 def test_model_idle_timeout_validates_direct_settings(value) -> None:
     with pytest.raises(SettingsError):
         Settings(model_idle_seconds=value)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(" Legacy ", "legacy"), ("C-DENOISE-WEBGPU\r", "c-denoise-webgpu")],
+)
+def test_runtime_environment_is_normalized_like_other_choices(
+    monkeypatch, value: str, expected: str
+) -> None:
+    monkeypatch.setenv("LOCAL_ENGINE_RUNTIME", value)
+
+    assert Settings.from_env().inference_runtime == expected
+
+
+@pytest.mark.parametrize(("value", "expected"), [(" 1 ", True), ("0\r", False)])
+def test_require_current_release_flag_accepts_padded_values(
+    monkeypatch, value: str, expected: bool
+) -> None:
+    monkeypatch.setenv("LOCAL_ENGINE_REQUIRE_CURRENT_RELEASE", value)
+
+    assert Settings.from_env().require_current_release is expected
+
+
+@pytest.mark.parametrize("value", ["true", "yes", "on", "2", ""])
+def test_require_current_release_flag_rejects_unrecognized_values(
+    monkeypatch, value: str
+) -> None:
+    # Anything but exactly "1" used to disable release enforcement silently.
+    monkeypatch.setenv("LOCAL_ENGINE_REQUIRE_CURRENT_RELEASE", value)
+
+    with pytest.raises(SettingsError, match="LOCAL_ENGINE_REQUIRE_CURRENT_RELEASE"):
+        Settings.from_env()

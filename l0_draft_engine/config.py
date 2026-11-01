@@ -34,6 +34,13 @@ def _env_float(name: str, default: float, minimum: float, maximum: float) -> flo
     return value
 
 
+def _env_flag(name: str) -> bool:
+    raw = os.environ.get(name, "0").strip()
+    if raw not in {"0", "1"}:
+        raise SettingsError(f"{name} must be 0 or 1")
+    return raw == "1"
+
+
 def _default_device() -> str:
     if platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
         return "mps"
@@ -92,8 +99,8 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         return cls(
-            inference_runtime=os.environ.get("LOCAL_ENGINE_RUNTIME", "c-denoise-webgpu"),
-            require_current_release=os.environ.get("LOCAL_ENGINE_REQUIRE_CURRENT_RELEASE", "0") == "1",
+            inference_runtime=os.environ.get("LOCAL_ENGINE_RUNTIME", "c-denoise-webgpu").strip().lower(),
+            require_current_release=_env_flag("LOCAL_ENGINE_REQUIRE_CURRENT_RELEASE"),
             host=os.environ.get("LOCAL_ENGINE_HOST", "127.0.0.1").strip(),
             port=_env_int("LOCAL_ENGINE_PORT", 8767, 1, 65535),
             device=os.environ.get("LOCAL_ENGINE_DEVICE", _default_device()).strip().lower(),

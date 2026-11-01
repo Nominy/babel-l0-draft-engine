@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -805,3 +806,40 @@ def test_timing_cache_rotates_under_byte_limit_and_keeps_private_records(tmp_pat
     assert cache.get(first.taskId, TOKEN) is None
     assert cache.get(second.taskId, TOKEN, digest) is not None
     assert TimingCache(tmp_path / "timing", cache.max_bytes).get(second.taskId, TOKEN) is not None
+
+
+def test_timing_cache_eviction_keeps_the_record_just_written(tmp_path: Path) -> None:
+    cache = TimingCache(tmp_path / "timing", 4 * 1024**3)
+    first = TranscriptionResponse.model_validate(timing_result("first/path"))
+    second = TranscriptionResponse.model_validate(timing_result("second/path"))
+    digest = "1" * 64
+    cache.put(first, TOKEN, digest)
+    first_path = next(cache.directory.glob("*.json"))
+    # Coarse timestamps or a clock step can give an older record an equal or later mtime.
+    later = time.time_ns() + 3600 * 10**9
+    os.utime(first_path, ns=(later, later))
+    cache.max_bytes = first_path.stat().st_size * 3 // 2
+    cache.put(second, TOKEN, digest)
+    assert cache.get(second.taskId, TOKEN, digest) is not None
+    assert cache.get(first.taskId, TOKEN) is None
+
+
+def test_timing_cache_removes_interrupted_temporary_writes(tmp_path: Path) -> None:
+    directory = tmp_path / "timing"
+    directory.mkdir()
+    # A write interrupted before os.replace leaves an uncounted .timing-* file forever.
+    leftover = directory / ".timing-interrupted"
+    leftover.write_bytes(b"{" * 4096)
+    TimingCache(directory, 4 * 1024**3)
+    assert not leftover.exists()
+
+
+@pytest.mark.parametrize(("value", "expected"), [(" 1 ", True), ("0", False), ("true", None), ("on", None)])
+def test_require_current_release_flag_is_strict(monkeypatch, value: str, expected: bool | None) -> None:
+    # Anything but exactly "1" used to disable release enforcement silently.
+    monkeypatch.setenv("COORDINATOR_REQUIRE_CURRENT_RELEASE", value)
+    if expected is None:
+        with pytest.raises(ValueError, match="COORDINATOR_REQUIRE_CURRENT_RELEASE"):
+            CoordinatorSettings.from_env()
+    else:
+        assert CoordinatorSettings.from_env().require_current_release is expected

@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 from queue import Queue, Empty
@@ -20,6 +21,18 @@ from .enhancement import (
     COPY_BYTES, EnhancementModel, EnhancementPayload, EnhancementProgress,
     EnhancementResult, _validate_wav,
 )
+
+
+def _rpc_seconds() -> float:
+    raw = os.environ.get("BABEL_INFERENCE_RPC_SECONDS", "840")
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = math.nan
+    # Queue.get hangs on nan and overflows past TIMEOUT_MAX; reject before sending a request.
+    if not 0 < seconds <= threading.TIMEOUT_MAX:
+        raise ModelUnavailableError("BABEL_INFERENCE_RPC_SECONDS must be a positive finite number of seconds")
+    return seconds
 
 
 class BrowserDraftEngine:
@@ -67,9 +80,10 @@ class BrowserDraftEngine:
 
     def _call(self, operation, *, on_progress=None, **values):
         with self._lock:
+            seconds = _rpc_seconds()
             self._start()
             identity = uuid.uuid4().hex
-            deadline = time.monotonic() + float(os.environ.get("BABEL_INFERENCE_RPC_SECONDS", "840"))
+            deadline = time.monotonic() + seconds
             try:
                 self._process.stdin.write(json.dumps({"id": identity, "operation": operation, **values}) + "\n")
                 self._process.stdin.flush()

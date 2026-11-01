@@ -86,6 +86,23 @@ def test_rpc_progress_does_not_renew_absolute_deadline(monkeypatch):
     assert stopped == [True]
 
 
+@pytest.mark.parametrize("value", ["nan", "inf", "1e300", "0", "-5", "eight"])
+def test_rpc_rejects_unusable_timeout_before_sending(monkeypatch, value):
+    # nan blocked forever in Queue.get, inf/huge raised OverflowError after the request was
+    # written (its late reply then desynchronized the next call), 0/negative killed the backend.
+    engine, pipe, stopped = rpc_engine(monkeypatch, [])
+    monkeypatch.setenv("BABEL_INFERENCE_RPC_SECONDS", value)
+
+    def receive(*, timeout):
+        raise AssertionError(f"waited with timeout {timeout!r}")
+
+    engine._responses = SimpleNamespace(get=receive)
+    with pytest.raises(ModelUnavailableError, match="BABEL_INFERENCE_RPC_SECONDS"):
+        engine._call("draft")
+    assert pipe.getvalue() == ""
+    assert not stopped
+
+
 def test_rpc_invalid_progress_stops_before_final(monkeypatch):
     engine, _, stopped = rpc_engine(monkeypatch, [
         {"id": IDENTITY, "progress": {}}, {"id": IDENTITY, "result": {}},
