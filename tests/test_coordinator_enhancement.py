@@ -697,7 +697,7 @@ async def test_original_validation_rejects_before_enqueue(tmp_path, change):
 @pytest.mark.anyio
 async def test_header_admission_and_release_guards(tmp_path):
     async with environment(tmp_path, max_inflight_requests=1, require_current_release=True) as (app, client):
-        worker = await register(client)
+        await register(client)
         request_id, pending, job = await admitted(app, client)
         assert (await submit(client, str(uuid.uuid4()))).status_code == 429
         headers = owner_headers(str(uuid.uuid4()))
