@@ -66,6 +66,11 @@ class BodyLimitMiddleware:
             await JSONResponse({"detail": "request exceeds size limit"}, status_code=413)(scope, receive, send)
 
 
+def require_local_proxy(request: Request) -> None:
+    if request.headers.get("x-babel-local-engine") != "1":
+        raise HTTPException(403, "local proxy header is required")
+
+
 def parse_request_id(request: Request) -> str:
     if "x-babel-request-id" not in request.headers:
         return str(uuid.uuid4())

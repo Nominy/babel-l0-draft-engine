@@ -19,7 +19,7 @@ from .engine import DraftEngine, DraftInputError, ModelUnavailableError
 from .browser_engine import BrowserDraftEngine
 from .http_common import (
     BodyLimitMiddleware, check_content_length, copy_wav_upload, parse_draft_form, parse_request_id,
-    read_form,
+    read_form, require_local_proxy,
 )
 from .inference_release import RELEASE_HEADER
 from .inference_queue import DuplicateRequestIdError, InferenceQueue, QueueTicket
@@ -88,11 +88,6 @@ async def _close_uploads(uploads: list[StarletteUploadFile]) -> None:
         *(upload.close() for upload in uploads),
         return_exceptions=True,
     )
-
-
-def _require_local_proxy(request: Request) -> None:
-    if request.headers.get("x-babel-local-engine") != "1":
-        raise HTTPException(403, "local proxy header is required")
 
 
 def create_app(
@@ -173,7 +168,7 @@ def create_app(
 
     @service.post("/v1/transcribe", response_model=TranscriptionResponse)
     async def transcribe(request: Request) -> TranscriptionResponse:
-        _require_local_proxy(request)
+        require_local_proxy(request)
         request_id = parse_request_id(request)
         check_content_length(request, resolved_settings.max_request_bytes)
         admission_gate.acquire()
@@ -212,7 +207,7 @@ def create_app(
 
     @service.post("/v1/enhance", response_class=EnhancementResponse)
     async def enhance(request: Request) -> EnhancementResponse:
-        _require_local_proxy(request)
+        require_local_proxy(request)
         if not isinstance(resolved_engine, BrowserDraftEngine):
             raise HTTPException(503, "enhancement requires the trusted WebGPU runtime")
         request_id = parse_request_id(request)
@@ -265,7 +260,7 @@ def create_app(
 
     @service.post("/v1/draft", response_model=DraftResponse)
     async def draft(request: Request, body: DraftTimingRequest) -> DraftResponse:
-        _require_local_proxy(request)
+        require_local_proxy(request)
         request_id = parse_request_id(request)
         admission_gate.acquire()
         try:

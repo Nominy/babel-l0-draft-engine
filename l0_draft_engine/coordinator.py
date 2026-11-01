@@ -41,7 +41,7 @@ from starlette.types import Message, Receive, Scope, Send
 
 from .http_common import (
     CHUNK_BYTES, BodyLimitMiddleware, check_content_length, copy_wav_upload,
-    parse_draft_form, parse_request_id, read_form,
+    parse_draft_form, parse_request_id, read_form, require_local_proxy,
 )
 from .schemas import DraftOptions, DraftPayload, DraftResponse, TranscriptionResponse
 from .enhancement import (
@@ -295,7 +295,8 @@ def _timing_input_digest(payload: DraftPayload, audio_digests: tuple[str, ...]) 
 @dataclass
 class TimingFlight:
     input_digest: str
-    result: asyncio.Future[TranscriptionResponse | None]
+    result: asyncio.Future[TranscriptionResponse | None] = field(
+        default_factory=lambda: asyncio.get_running_loop().create_future())
 
 
 class TimingCache:
@@ -1160,8 +1161,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
 
     @service.post("/v1/enhance")
     async def enhance(request: Request) -> Response:
-        if request.headers.get("x-babel-local-engine") != "1":
-            raise HTTPException(403, "local proxy header is required")
+        require_local_proxy(request)
         token = _access_token(request)
         if len(token) != 43:
             raise HTTPException(401, "enhancement requires a 32-byte owner bearer capability")
@@ -1305,8 +1305,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
 
     @service.post("/v1/transcribe", response_model=TranscriptionResponse)
     async def transcribe(request: Request) -> Response | TranscriptionResponse:
-        if request.headers.get("x-babel-local-engine") != "1":
-            raise HTTPException(403, "local proxy header is required")
+        require_local_proxy(request)
         token = _access_token(request)
         request_id = parse_request_id(request)
         check_content_length(request, resolved.max_request_bytes)
@@ -1348,7 +1347,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                     if result is None:
                         raise HTTPException(503, "timing request failed")
                     return result
-                flight = TimingFlight(identity, asyncio.get_running_loop().create_future())
+                flight = TimingFlight(identity)
                 state.timing_flights[key] = flight
                 try:
                     response = await run_job(Job(request_id, "transcribe", payload, raw_payload,
