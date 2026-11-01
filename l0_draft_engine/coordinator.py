@@ -14,7 +14,7 @@ from .release_middleware import InferenceReleaseMiddleware
 import asyncio
 from contextlib import ExitStack, asynccontextmanager
 from collections import OrderedDict, deque
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from functools import cached_property
 import hashlib
@@ -303,12 +303,15 @@ class TimingCache:
     """Private, on-disk LRU keyed by task ID and bearer capability digest."""
 
     def __init__(self, directory: Path, max_bytes: int, *, response_model=TranscriptionResponse,
-                 release_id: str | None = RELEASE_ID, namespace: str = "v2") -> None:
+                 release_id: str | None = RELEASE_ID, namespace: str = "v2",
+                 validate: Callable[[TranscriptionResponse], None] | None = None) -> None:
         self.directory = directory
         self.max_bytes = max_bytes
         self.response_model = response_model
         self.release_id = release_id
         self.namespace = namespace
+        # Rejects records the current admission policy would not accept from a backend.
+        self.validate = validate
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         # The task-only format cannot prove lanes or preprocessing; never migrate it.
         for path in directory.glob("*.json"):
@@ -341,6 +344,8 @@ class TimingCache:
                 or not re.fullmatch(r"[0-9a-f]{64}", record["inputDigest"])
             ):
                 raise ValueError("invalid timing cache record")
+            if self.validate is not None:
+                self.validate(timing)
         except (ValueError, KeyError, TypeError, ValidationError):
             path.unlink(missing_ok=True)
             return None
@@ -507,7 +512,8 @@ class Coordinator:
     def __init__(self, settings: CoordinatorSettings, client: httpx.AsyncClient) -> None:
         self.settings = settings
         self.client = client
-        self.cache = TimingCache(settings.cache_dir, settings.cache_max_bytes)
+        self.cache = TimingCache(settings.cache_dir, settings.cache_max_bytes,
+                                 validate=validate_punctuated_timing if settings.require_current_release else None)
         self.timing_flights: dict[tuple[str, str], TimingFlight] = {}
         self.workers: dict[str, Worker] = {}
         self.jobs: dict[str, Job] = {}
@@ -1256,11 +1262,6 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
     async def cached_timing(task_id: str, token: str, deadline: float) -> TranscriptionResponse | None:
         cached = state.cache.get(task_id, token)
         if cached is not None:
-            if resolved.require_current_release:
-                try:
-                    validate_punctuated_timing(cached)
-                except ValueError:
-                    return None
             return cached
         flight = state.timing_flights.get(_timing_key(task_id, token))
         return None if flight is None else await flight_result(flight, token, deadline)

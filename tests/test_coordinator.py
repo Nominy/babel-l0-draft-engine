@@ -406,6 +406,35 @@ async def test_legacy_task_only_cache_is_invalidated_before_retranscription(tmp_
 
 
 @pytest.mark.anyio
+async def test_timing_cached_without_release_enforcement_is_recomputed_once_enforced() -> None:
+    unpunctuated = timing_result()
+    for track in unpunctuated["tracks"]:
+        del track["punctuationLabels"]
+    responses = [unpunctuated, timing_result()]
+
+    def backend(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/transcribe"
+        return httpx.Response(200, json=responses.pop(0))
+
+    upstream = httpx.AsyncClient(transport=httpx.MockTransport(backend))
+    lenient = create_app(settings(), client=upstream)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=lenient), base_url="http://coordinator") as client:
+        assert (await submit(client, "transcribe", "lenient")).status_code == 200
+    enforced = create_app(settings(require_current_release=True), client=upstream)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=enforced), base_url="http://coordinator",
+                                 headers={"X-Babel-Inference-Release": RELEASE_ID}) as client:
+        response = await submit(client, "transcribe", "enforced")
+        assert response.status_code == 200, response.text
+        assert response.json() == {**timing_result(), "accessToken": TOKEN}
+        lookup = await client.post("/v1/timing/lookup", json={"taskId": "task-1"},
+                                   headers={"Authorization": f"Bearer {TOKEN}"})
+        assert lookup.json() == response.json()
+    assert responses == []
+    await upstream.aclose()
+
+
+
+@pytest.mark.anyio
 async def test_official_service_precedes_idle_swarm_and_preserves_backend_queue_status() -> None:
     started = asyncio.Event()
     release = asyncio.Event()
