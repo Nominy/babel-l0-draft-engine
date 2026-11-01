@@ -762,6 +762,31 @@ async def test_multipart_and_body_limits_prevent_dispatch() -> None:
     await upstream.aclose()
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["/v1/draft", "/v1/timing/lookup"])
+async def test_public_task_json_bodies_use_the_json_limit_not_the_upload_limit(monkeypatch, path: str) -> None:
+    monkeypatch.setattr(coordinator_module, "WORKER_BODY_BYTES", 64)
+    upstream = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+    app = create_app(settings(), client=upstream)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
+        response = await client.post(path, json={"taskId": "t" * 100},
+                                     headers={"Authorization": f"Bearer {TOKEN}"})
+        assert response.status_code == 413
+    await upstream.aclose()
+
+
+@pytest.mark.anyio
+async def test_oversized_worker_json_answers_413_not_a_parse_error(monkeypatch) -> None:
+    monkeypatch.setattr(coordinator_module, "WORKER_BODY_BYTES", 64)
+    upstream = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
+    app = create_app(settings(), client=upstream)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
+        response = await client.post("/v1/workers/lease", json={"workerId": "w" * 100, "token": "t"})
+        assert response.status_code == 413
+        assert response.json() == {"detail": "request exceeds size limit"}
+    await upstream.aclose()
+
+
 def test_timing_cache_rotates_under_byte_limit_and_keeps_private_records(tmp_path: Path) -> None:
     cache = TimingCache(tmp_path / "timing", 4 * 1024**3)
     first = TranscriptionResponse.model_validate({**timing_result("first/path"), "accessToken": TOKEN})

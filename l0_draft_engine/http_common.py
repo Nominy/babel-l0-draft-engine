@@ -21,8 +21,11 @@ CHUNK_BYTES = 1024 * 1024
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
 
 
-class BodyTooLarge(Exception):
-    pass
+class BodyTooLarge(HTTPException):
+    """An HTTPException so FastAPI body parsing re-raises it as 413 instead of a 400 parse error."""
+
+    def __init__(self) -> None:
+        super().__init__(413, "request exceeds size limit")
 
 
 class BodyLimitMiddleware:
@@ -98,7 +101,7 @@ async def read_form(request: Request) -> FormData:
     """Parse a multipart body; parser failures are 400, size limits and HTTP errors propagate."""
     try:
         return await request.form()
-    except (BodyTooLarge, HTTPException):
+    except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(400, "invalid multipart request") from exc
