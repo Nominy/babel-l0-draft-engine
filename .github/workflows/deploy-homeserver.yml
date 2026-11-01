@@ -47,6 +47,7 @@ jobs:
       cancel-in-progress: false
     env:
       DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+      L0_DEPLOY_KEY: ${{ secrets.L0_DEPLOY_KEY }}
       SERVER_HOST: ${{ secrets.SERVER_HOST }}
       SERVER_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS }}
       SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
@@ -59,7 +60,7 @@ jobs:
           set -euo pipefail
 
           missing=0
-          for name in SERVER_HOST SERVER_USER SERVER_SSH_KEY SERVER_KNOWN_HOSTS; do
+          for name in SERVER_HOST SERVER_USER SERVER_SSH_KEY SERVER_KNOWN_HOSTS L0_DEPLOY_KEY; do
             if [ -z "${!name:-}" ]; then
               echo "::error::Required deployment secret $name is not configured"
               missing=1
@@ -92,6 +93,13 @@ jobs:
           printf '%s\n' "$SERVER_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/known_hosts"
 
+          # Read-only GitHub deploy key, forwarded to the server so it can fetch this repository.
+          agent_sock="$RUNNER_TEMP/ssh-agent.sock"
+          eval "$(ssh-agent -s -a "$agent_sock")" >/dev/null
+          printf '%s\n' "$L0_DEPLOY_KEY" | tr -d '\r' | ssh-add -q -
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+
       - name: Deploy and verify health
         shell: bash
         run: |
@@ -102,6 +110,8 @@ jobs:
             -F /dev/null \
             -i "$HOME/.ssh/deploy_key" \
             -p "$SERVER_PORT" \
+            -A \
+            -o ForwardAgent=yes \
             -o BatchMode=yes \
             -o ConnectTimeout=20 \
             -o IdentitiesOnly=yes \
@@ -151,8 +161,14 @@ jobs:
             had_env=1
           fi
 
-          git fetch --prune origin main
-          git reset --hard origin/main
+          # Fetch over SSH with the forwarded read-only deploy key; the configured remote is left unchanged.
+          if [ -z "${SSH_AUTH_SOCK:-}" ]; then
+            echo "SSH agent forwarding is unavailable on the server" >&2
+            exit 1
+          fi
+          GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new' \
+            git fetch --prune git@github.com:Nominy/babel-l0-draft-engine.git main
+          git reset --hard FETCH_HEAD
 
           if [ "$had_env" -eq 1 ]; then
             cp -p "$env_backup" .env
@@ -176,3 +192,11 @@ jobs:
           echo "Health check did not become healthy. Last response: ${health_body:-<empty>}" >&2
           exit 1
           REMOTE
+
+      - name: Stop SSH agent
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${SSH_AGENT_PID:-}" ]; then
+            ssh-agent -k >/dev/null || true
+          fi
