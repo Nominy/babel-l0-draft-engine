@@ -77,14 +77,15 @@ def _run_ffmpeg(source: Path, destination: Path, mode: str, sample_rate: int = 1
     if target_frame_count <= 0:
         raise EngineError(f"cannot preprocess empty audio: {source}")
     temporary = destination.with_name(f"{destination.stem}.{os.getpid()}.tmp.wav")
-    filters = ["highpass=f=45"]
-    if mode == "afftdn":
-        filters.append("afftdn=nr=10:nf=-50:tn=1")
-    elif mode != "raw":
+    if mode not in ("raw", "afftdn"):
         raise EngineError(f"unsupported preprocessing mode: {mode}")
-    filters.append(f"aresample={sample_rate}")
-    filters.append(f"apad=whole_len={target_frame_count}")
-    filters.append(f"atrim=end_sample={target_frame_count}")
+    filters = [
+        "highpass=f=45",
+        *(["afftdn=nr=10:nf=-50:tn=1"] if mode == "afftdn" else []),
+        f"aresample={sample_rate}",
+        f"apad=whole_len={target_frame_count}",
+        f"atrim=end_sample={target_frame_count}",
+    ]
     command = [
         "ffmpeg",
         "-hide_banner",
@@ -236,67 +237,28 @@ def segment_track(
         max(1, math.ceil(config.bridge_gap_ms / config.frame_ms)),
         max(1, math.ceil(config.minimum_activity_ms / config.frame_ms)),
     )
-    active_runs = list(_runs(activity, True))
-    if not active_runs:
-        return [], {
-            "noise_floor_dbfs": noise_floor,
-            "activity_threshold_dbfs": threshold,
-            "active_fraction": 0.0,
-            "coarse_segments": 0.0,
-        }
-
-    coarse_silence_frames = max(1, math.ceil(config.coarse_silence_ms / config.frame_ms))
-    coarse_padding = round(config.coarse_padding_ms * track.sample_rate / 1000)
-    split_frames = [
-        (start + end) // 2
-        for start, end in _runs(activity, False)
-        if end - start >= coarse_silence_frames
-        and start > active_runs[0][0]
-        and end < active_runs[-1][1]
-    ]
-    boundaries = [active_runs[0][0] * frame_samples]
-    boundaries.extend(frame * frame_samples for frame in split_frames)
-    boundaries.append(min(track.frame_count, active_runs[-1][1] * frame_samples))
-
-    coarse_ranges: list[tuple[int, int]] = []
-    for left, right in zip(boundaries, boundaries[1:]):
-        first_active = next(
-            (
-                index
-                for index in range(
-                    left // frame_samples,
-                    min(len(activity), math.ceil(right / frame_samples)),
-                )
-                if activity[index]
-            ),
-            None,
-        )
-        last_active = next(
-            (
-                index
-                for index in range(
-                    min(len(activity), math.ceil(right / frame_samples)) - 1,
-                    left // frame_samples - 1,
-                    -1,
-                )
-                if activity[index]
-            ),
-            None,
-        )
-        if first_active is None or last_active is None:
-            continue
-        start = max(left, first_active * frame_samples - coarse_padding)
-        end = min(
-            right,
-            track.frame_count,
-            (last_active + 1) * frame_samples + coarse_padding,
-        )
-        coarse_ranges.append((start, end))
-
-    coarse = [
-        _make_s2_segment(track.lane, start, end, track.sample_rate)
-        for start, end in coarse_ranges
-    ]
+    coarse: list[Segment] = []
+    if active_runs := list(_runs(activity, True)):
+        coarse_silence_frames = max(1, math.ceil(config.coarse_silence_ms / config.frame_ms))
+        coarse_padding = round(config.coarse_padding_ms * track.sample_rate / 1000)
+        split_frames = [
+            (start + end) // 2
+            for start, end in _runs(activity, False)
+            if end - start >= coarse_silence_frames
+            and start > active_runs[0][0]
+            and end < active_runs[-1][1]
+        ]
+        boundaries = [active_runs[0][0] * frame_samples]
+        boundaries.extend(frame * frame_samples for frame in split_frames)
+        boundaries.append(min(track.frame_count, active_runs[-1][1] * frame_samples))
+        for left, right in zip(boundaries, boundaries[1:]):
+            frames = range(left // frame_samples, min(len(activity), math.ceil(right / frame_samples)))
+            active = [index for index in frames if activity[index]]
+            if not active:
+                continue
+            start = max(left, active[0] * frame_samples - coarse_padding)
+            end = min(right, track.frame_count, (active[-1] + 1) * frame_samples + coarse_padding)
+            coarse.append(_make_s2_segment(track.lane, start, end, track.sample_rate))
     diagnostics = {
         "noise_floor_dbfs": noise_floor,
         "activity_threshold_dbfs": threshold,
