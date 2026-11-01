@@ -34,10 +34,14 @@ class E2EModel(BaseModel):
     segmentationSha256: str = Field(pattern=SHA)
     decoderSha256: str = Field(pattern=SHA)
 
+    def identity(self) -> dict:
+        """Artifact hashes a worker must report having executed."""
+        return self.model_dump(exclude={"protocol", "release", "decoderSha256"})
+
     def capability(self) -> dict:
         return {"ready": True, "protocol": self.protocol, "release": self.release,
                 "provider": "webgpu", "audio": "original", "neuralCpuFallback": False,
-                "llm": False, "e2e": self.model_dump(exclude={"protocol", "release", "decoderSha256"}),
+                "llm": False, "e2e": self.identity(),
                 "resources": {"e2e/decoder.json": self.decoderSha256}}
 
     def matches_report(self, report: object) -> bool:
@@ -125,8 +129,8 @@ def validate_result(job, value: dict) -> E2ETiming | E2EDraft:
             or not isinstance(e2e, dict) or e2e.get("audio") != "original" or e2e.get("llm") is not False):
         raise ValueError("shared E2E result has incompatible execution evidence")
     executed_model = execution.get("model")
-    if not isinstance(executed_model, dict) or any(executed_model.get(key) != getattr(model, key) for key in
-            ("checkpointSha256", "graphSha256", "sidecarSha256", "frontendSha256", "segmentationSha256")):
+    if not isinstance(executed_model, dict) or any(
+            executed_model.get(key) != value for key, value in model.identity().items()):
         raise ValueError("shared E2E model identity differs")
     lanes = [track.lane for track in job.payload.tracks]
     if isinstance(result, E2ETiming):
@@ -302,7 +306,6 @@ def mount_routes(service, state, settings, transport):
                 pass
         return status
 
-
     def owned_timing(task_id, token, model):
         timing = cache.get(task_id, token)
         if timing is None or timing.models.get("release") != model.release:
@@ -325,8 +328,8 @@ def mount_routes(service, state, settings, transport):
             try:
                 tracks = [E2ETrackSpec.model_validate(track) for track in timing.models["swarmInput"]]
                 if body.options and body.options.preserveRows:
-                    rows = body.options.preserveRows
-                    if len({row.rowId for row in rows}) != len(rows) or any(row.speakerKey not in {t.lane for t in tracks} for row in rows):
+                    rows, lanes = body.options.preserveRows, {track.lane for track in tracks}
+                    if len({row.rowId for row in rows}) != len(rows) or any(row.speakerKey not in lanes for row in rows):
                         raise ValueError("invalid preserved row identities")
                 payload = E2EPayload(taskId=body.taskId, tracks=tracks, e2eModel=model,
                                      timing=timing.model_dump(exclude={"accessToken"}), options=body.options)
