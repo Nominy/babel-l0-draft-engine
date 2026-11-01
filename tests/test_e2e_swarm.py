@@ -203,6 +203,17 @@ async def test_duplicate_upload_outliving_its_wait_answers_503(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_timing_beyond_cache_capacity_answers_503(tmp_path):
+    def official(request):
+        if request.url.path.endswith("capabilities"):
+            return httpx.Response(200, json=MODEL.capability())
+        return httpx.Response(200, json=timing())
+    async with environment(tmp_path, official, cache_max_bytes=64) as (_, client):
+        response = await upload(client)
+        assert response.status_code == 503, response.text
+
+
+@pytest.mark.anyio
 async def test_release_is_checked_before_audio_is_parsed(tmp_path):
     async with environment(tmp_path) as (_, client):
         response = await client.post("/v1/e2e/transcribe", content=b"not multipart", headers={**HEADERS, "X-Babel-E2E-Release": "old"})

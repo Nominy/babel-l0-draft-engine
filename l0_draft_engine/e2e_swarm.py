@@ -394,7 +394,10 @@ def mount_routes(service, state, settings, transport):
                 try:
                     job = Job(request_id, "e2e-transcribe", payload, paths=paths, owner_digest=key[1])
                     result = await dispatch(job, token, request)
-                    cache.put(result, token, identity)
+                    try:
+                        cache.put(result, token, identity)
+                    except ValueError as exc:
+                        raise HTTPException(503, "shared E2E timing exceeds cache capacity") from exc
                     future.set_result(result)
                     return result.model_copy(update={"accessToken": token}).model_dump(exclude_none=True)
                 finally:
