@@ -155,7 +155,7 @@ class CoordinatorSettings:
 
 
 class WorkerBodyLimitMiddleware(BodyLimitMiddleware):
-    """Bound worker JSON bodies tightly; multipart WAV completions use the request limit."""
+    """Bound JSON bodies tightly; owner audio uploads and multipart WAV completions use the request limit."""
 
     def limit(self, scope: Scope) -> int:
         path = scope["path"]
@@ -164,7 +164,8 @@ class WorkerBodyLimitMiddleware(BodyLimitMiddleware):
             and dict(scope.get("headers", [])).get(b"content-type", b"").lower().startswith(b"multipart/form-data")
         )
         if (path.startswith(("/v1/workers/", "/v1/jobs/"))
-                or path in ("/v1/e2e/draft", "/v1/e2e/timing/lookup")) and not multipart_completion:
+                or path in ("/v1/draft", "/v1/timing/lookup", "/v1/e2e/draft", "/v1/e2e/timing/lookup")
+        ) and not multipart_completion:
             return WORKER_BODY_BYTES
         return self.max_bytes
 
