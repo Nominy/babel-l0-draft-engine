@@ -67,9 +67,16 @@ class Word:
 class RowCandidate:
     segment: Segment
     words: tuple[str, ...]
-    track_sha256: str
     fallback_text: str | None = None
     preserved: PreserveRow | None = None
+
+
+def _initialize(factory: Callable[[], Any], label: str) -> Any:
+    try:
+        return factory()
+    except Exception as exc:
+        raise ModelUnavailableError(f"cannot initialize {label}: {exc}") from exc
+
 
 
 class DraftEngine:
@@ -168,7 +175,6 @@ class DraftEngine:
                 self._unload_models()
 
     def _load_asr(self) -> Any:
-        # _get_asr wraps load failures in ModelUnavailableError.
         return GigaAMRecognizer(self.settings.gigaam_model_path, self.settings.device)
 
     def _load_formatter(self) -> PunctuationFormatter:
@@ -180,20 +186,12 @@ class DraftEngine:
 
     def _get_asr(self) -> Any:
         if self._asr is None:
-            try:
-                self._asr = self._asr_factory()
-            except ModelUnavailableError:
-                raise
-            except Exception as exc:
-                raise ModelUnavailableError(f"cannot initialize GigaAM: {exc}") from exc
+            self._asr = _initialize(self._asr_factory, "GigaAM")
         return self._asr
 
     def _get_formatter(self) -> Any:
         if self._formatter is None:
-            try:
-                self._formatter = self._formatter_factory()
-            except Exception as exc:
-                raise ModelUnavailableError(f"cannot initialize punctuation model: {exc}") from exc
+            self._formatter = _initialize(self._formatter_factory, "punctuation model")
         return self._formatter
 
     def _asr_cached(self) -> bool:
@@ -215,6 +213,7 @@ class DraftEngine:
             path / "pytorch_model.bin"
         ).is_file()
         return metadata_present and weights_present
+
     def _asr_configured(self) -> bool:
         reference = str(self.settings.gigaam_model_path)
         path = Path(reference)
@@ -224,7 +223,6 @@ class DraftEngine:
         reference = str(self.settings.punctuation_model_path)
         path = Path(reference)
         return path.is_dir() if path.is_absolute() or reference.startswith(".") else True
-
 
     def model_summary(self) -> dict[str, object]:
         asr_reference = str(self.settings.gigaam_model_path)
@@ -313,58 +311,39 @@ class DraftEngine:
                             destination.writeframes(pcm)
 
                         offset = segment.start_seconds
-                        segment_words = (
-                            Word(
-                                offset + word.start,
-                                offset + word.end,
-                                word.surface,
-                            )
-                            for word in model.transcribe(segment_path)
-                        )
-                        for word in segment_words:
+                        for word in model.transcribe(segment_path):
+                            start, end = offset + word.start, offset + word.end
                             if (
-                                not math.isfinite(word.start)
-                                or not math.isfinite(word.end)
-                                or word.start < segment.start_seconds
-                                or word.end <= word.start
-                                or word.end > segment.end_seconds
-                                or not word.surface
+                                word.surface
+                                and math.isfinite(start)
+                                and math.isfinite(end)
+                                and segment.start_seconds <= start < end <= segment.end_seconds
                             ):
-                                continue
-                            words.append(word)
+                                words.append(Word(start, end, word.surface))
         except Exception as exc:
             raise ModelUnavailableError(
                 f"ASR failed for lane {track.lane}: {exc}"
             ) from exc
-        words.sort(
-            key=lambda word: (
-                (word.start + word.end) / 2,
-                word.start,
-                word.end,
-                word.surface,
-            )
-        )
+        words.sort(key=lambda word: (word.start, word.end, word.surface))
         return words
 
     @staticmethod
     def _group_rows(
-        payload: DraftPayload,
-        tracks: dict[str, AudioTrack],
-        coarse_by_lane: dict[str, Sequence[Segment]],
-        words_by_lane: dict[str, Sequence[Word]],
+        timing_tracks: Sequence[TranscriptionTrack],
+        preserved: Sequence[PreserveRow] | None,
     ) -> list[RowCandidate]:
+        tracks = {track.lane: track for track in timing_tracks}
         midpoints_by_lane = {
-            lane: [(word.start + word.end) / 2 for word in words]
-            for lane, words in words_by_lane.items()
+            track.lane: [(token.startSeconds + token.endSeconds) / 2 for token in track.tokens]
+            for track in timing_tracks
         }
 
         def words_between(lane: str, start: float, end: float) -> tuple[str, ...]:
             midpoints = midpoints_by_lane[lane]
             left, right = bisect_left(midpoints, start), bisect_left(midpoints, end)
-            return tuple(word.surface for word in words_by_lane[lane][left:right])
+            return tuple(token.text for token in tracks[lane].tokens[left:right])
 
         candidates: list[RowCandidate] = []
-        preserved = payload.options.preserveRows if payload.options is not None else None
         if preserved is not None:
             for row in preserved:
                 lane = row.speakerKey
@@ -380,27 +359,30 @@ class DraftEngine:
                         raise DraftInputError(
                             f"preserved row {row.rowId} has no ASR words or existing text"
                         )
-                sample_rate = tracks[lane].sample_rate
+                sample_rate = tracks[lane].sampleRate
                 start_sample = round(row.startSeconds * sample_rate)
                 end_sample = max(start_sample + 1, round(row.endSeconds * sample_rate))
                 candidates.append(
                     RowCandidate(
                         segment=Segment(row.rowId, lane, start_sample, end_sample, sample_rate),
                         words=words,
-                        track_sha256=tracks[lane].pcm_sha256,
                         fallback_text=fallback,
                         preserved=row,
                     )
                 )
             return candidates
 
-        for track_spec in payload.tracks:
-            lane = track_spec.lane
-            if not words_by_lane[lane]:
+        for track in timing_tracks:
+            lane = track.lane
+            if not track.tokens:
                 continue
+            segments = (
+                Segment(segment.id, lane, segment.startSample, segment.endSample, segment.sampleRate)
+                for segment in track.segments
+            )
             lane_candidates = [
-                RowCandidate(segment, words, tracks[lane].pcm_sha256)
-                for segment in coarse_by_lane[lane]
+                RowCandidate(segment, words)
+                for segment in segments
                 if (words := words_between(lane, segment.start_seconds, segment.end_seconds))
             ]
             if not lane_candidates:
@@ -441,11 +423,12 @@ class DraftEngine:
                     f"punctuation model returned the wrong row count for lane {lane}"
                 )
             for candidate, text in zip(lane_candidates, texts):
-                if not str(text).strip():
+                text = str(text).strip()
+                if not text:
                     raise ModelUnavailableError(
                         f"punctuation model returned an empty row for lane {lane}"
                     )
-                formatted[candidate.segment.id] = str(text).strip()
+                formatted[candidate.segment.id] = text
         return formatted
 
     def _prepare_audio(
@@ -454,11 +437,11 @@ class DraftEngine:
         audio_paths: dict[str, Path],
     ) -> tuple[
         str,
-        list[str],
         dict[str, AudioTrack],
         dict[str, Sequence[Segment]],
         dict[str, dict[str, float]],
     ]:
+        """Prepare each lane in payload order; the returned dicts keep that order."""
         expected_lanes = [track.lane for track in payload.tracks]
         if set(audio_paths) != set(expected_lanes) or len(audio_paths) != 2:
             raise DraftInputError("audio paths must match exactly two payload lanes")
@@ -492,68 +475,46 @@ class DraftEngine:
                 del pcm, segmentation_pcm
         except L0EngineError as exc:
             raise DraftInputError(str(exc)) from exc
-        return preprocessing, expected_lanes, tracks, coarse_by_lane, diagnostics
+        return preprocessing, tracks, coarse_by_lane, diagnostics
 
     def transcribe(
         self, payload: DraftPayload, audio_paths: dict[str, Path]
     ) -> TranscriptionResponse:
         started = time.perf_counter()
-        (
-            preprocessing,
-            expected_lanes,
-            tracks,
-            coarse_by_lane,
-            diagnostics,
-        ) = self._prepare_audio(payload, audio_paths)
+        preprocessing, tracks, coarse_by_lane, diagnostics = self._prepare_audio(
+            payload, audio_paths
+        )
         preprocess_finished = time.perf_counter()
 
-        wait_started = time.perf_counter()
         with self.model_session(), self._gpu_lock:
             inference_started = time.perf_counter()
             model = self._get_asr()
             words_by_lane = {
-                lane: self._transcribe_lane(
-                    model, tracks[lane], coarse_by_lane[lane]
-                )
-                for lane in expected_lanes
+                lane: self._transcribe_lane(model, track, coarse_by_lane[lane])
+                for lane, track in tracks.items()
             }
             asr_finished = time.perf_counter()
             del model
 
-        response_tracks: list[TranscriptionTrack] = []
-        for lane in expected_lanes:
-            track = tracks[lane]
-            lane_words = sorted(
-                words_by_lane[lane],
-                key=lambda word: (word.start, word.end, word.surface),
+        def token_id(lane: str, track: AudioTrack, index: int, word: Word) -> str:
+            identity = (
+                payload.taskId, lane, track.pcm_sha256, str(index),
+                word.start.hex(), word.end.hex(), word.surface,
             )
-            tokens = [
-                TranscriptionToken(
-                    id=str(
-                        uuid.uuid5(
-                            TOKEN_NAMESPACE,
-                            "|".join(
-                                (
-                                    payload.taskId,
-                                    lane,
-                                    track.pcm_sha256,
-                                    str(token_index),
-                                    word.start.hex(),
-                                    word.end.hex(),
-                                    word.surface,
-                                )
-                            ),
-                        )
-                    ),
-                    text=word.surface,
-                    startSeconds=word.start,
-                    endSeconds=word.end,
-                )
-                for token_index, word in enumerate(lane_words)
-            ]
-            response_tracks.append(TranscriptionTrack(
+            return str(uuid.uuid5(TOKEN_NAMESPACE, "|".join(identity)))
+
+        response_tracks = [
+            TranscriptionTrack(
                 lane=lane,
-                tokens=tokens,
+                tokens=[
+                    TranscriptionToken(
+                        id=token_id(lane, track, index, word),
+                        text=word.surface,
+                        startSeconds=word.start,
+                        endSeconds=word.end,
+                    )
+                    for index, word in enumerate(words_by_lane[lane])
+                ],
                 segments=[
                     TimingSegment(
                         id=segment.id,
@@ -567,7 +528,9 @@ class DraftEngine:
                 ],
                 pcmSha256=track.pcm_sha256,
                 sampleRate=track.sample_rate,
-            ))
+            )
+            for lane, track in tracks.items()
+        ]
 
         finished = time.perf_counter()
         return TranscriptionResponse(
@@ -580,7 +543,7 @@ class DraftEngine:
                 "preprocessing": preprocessing,
                 "latencyMs": {
                     "preparation": round((preprocess_finished - started) * 1000),
-                    "gpuQueue": round((inference_started - wait_started) * 1000),
+                    "gpuQueue": round((inference_started - preprocess_finished) * 1000),
                     "asr": round((asr_finished - inference_started) * 1000),
                     "total": round((finished - started) * 1000),
                 },
@@ -591,100 +554,68 @@ class DraftEngine:
 
     def draft(self, timing: TranscriptionResponse, options: DraftOptions | None = None) -> DraftResponse:
         started = time.perf_counter()
-        payload = DraftPayload(
+        # The payload validates lane and preserved-row identities against the timing.
+        task_id = DraftPayload(
             taskId=timing.taskId,
             tracks=[
                 {"lane": track.lane, "fieldName": f"audio:{index}"}
                 for index, track in enumerate(timing.tracks)
             ],
             options=options,
-        )
-        tracks = {
-            track.lane: AudioTrack(
-                lane=track.lane, derived_path="", sample_rate=track.sampleRate,
-                frame_count=0, pcm_sha256=track.pcmSha256,
-            )
-            for track in timing.tracks
-        }
-        segments = {
-            track.lane: [
-                Segment(
-                    id=segment.id, lane=track.lane,
-                    start_sample=segment.startSample, end_sample=segment.endSample,
-                    sample_rate=segment.sampleRate,
-                )
-                for segment in track.segments
-            ]
-            for track in timing.tracks
-        }
-        words = {
-            track.lane: [
-                Word(token.startSeconds, token.endSeconds, token.text)
-                for token in track.tokens
-            ]
-            for track in timing.tracks
-        }
+        ).taskId
+        preserved = options.preserveRows if options is not None else None
         with self.model_session(), self._gpu_lock:
             inference_started = time.perf_counter()
-            candidates = self._group_rows(payload, tracks, segments, words)
+            candidates = self._group_rows(timing.tracks, preserved)
             formatted = self._format_candidates(candidates)
             inference_finished = time.perf_counter()
 
-        if options is not None and options.preserveRows is not None:
-            candidates = sorted(candidates, key=lambda candidate: candidate.preserved.index)
+        track_hashes = {track.lane: track.pcmSha256 for track in timing.tracks}
+
+        def row(candidate: RowCandidate) -> DraftRow:
+            segment, kept = candidate.segment, candidate.preserved
+            if kept is not None:
+                return DraftRow(
+                    id=kept.rowId, lane=segment.lane, startSeconds=kept.startSeconds,
+                    endSeconds=kept.endSeconds, text=formatted[segment.id],
+                )
+            identity = (
+                task_id, segment.lane, track_hashes[segment.lane],
+                str(segment.start_sample), str(segment.end_sample),
+            )
+            return DraftRow(
+                id=str(uuid.uuid5(ROW_NAMESPACE, "|".join(identity))),
+                lane=segment.lane,
+                startSeconds=round(segment.start_seconds, 6),
+                endSeconds=round(segment.end_seconds, 6),
+                text=formatted[segment.id],
+            )
+
+        if preserved is not None:
+            candidates.sort(key=lambda candidate: candidate.preserved.index)
         else:
             lane_order = {track.lane: index for index, track in enumerate(timing.tracks)}
-            candidates = sorted(
-                candidates,
+            candidates.sort(
                 key=lambda candidate: (
-                    candidate.segment.start_sample / candidate.segment.sample_rate,
+                    candidate.segment.start_seconds,
                     lane_order[candidate.segment.lane],
                     candidate.segment.end_sample,
                 ),
             )
-        rows: list[DraftRow] = []
-        for candidate in candidates:
-            segment, preserved = candidate.segment, candidate.preserved
-            rows.append(
-                DraftRow(
-                    id=preserved.rowId if preserved is not None else str(
-                        uuid.uuid5(
-                            ROW_NAMESPACE,
-                            "|".join(
-                                (
-                                    payload.taskId,
-                                    segment.lane,
-                                    candidate.track_sha256,
-                                    str(segment.start_sample),
-                                    str(segment.end_sample),
-                                )
-                            ),
-                        )
-                    ),
-                    lane=segment.lane,
-                    startSeconds=(
-                        preserved.startSeconds if preserved is not None
-                        else round(segment.start_seconds, 6)
-                    ),
-                    endSeconds=(
-                        preserved.endSeconds if preserved is not None
-                        else round(segment.end_seconds, 6)
-                    ),
-                    text=formatted[segment.id],
-                )
-            )
-        if not rows or any(row.endSeconds <= row.startSeconds for row in rows):
+        # DraftRow already rejects non-positive durations; only emptiness remains.
+        rows = [row(candidate) for candidate in candidates]
+        if not rows:
             raise DraftInputError("draft did not produce positive rows")
         finished = time.perf_counter()
         return DraftResponse(
             rows=rows,
             summary={
-                "taskId": payload.taskId,
+                "taskId": task_id,
                 "trackCount": 2,
                 "rowCount": len(rows),
                 "wordCount": sum(len(candidate.words) for candidate in candidates),
                 "preprocessing": timing.summary.get("preprocessing"),
-                "preservedRows": options is not None and options.preserveRows is not None,
+                "preservedRows": preserved is not None,
                 "latencyMs": {
                     "gpuQueue": round((inference_started - started) * 1000),
                     "l2": round((inference_finished - inference_started) * 1000),
