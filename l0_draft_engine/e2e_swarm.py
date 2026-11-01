@@ -5,7 +5,6 @@ import asyncio
 from contextlib import ExitStack
 import hashlib
 import json
-import math
 from pathlib import Path
 import tempfile
 import time
@@ -152,11 +151,9 @@ def validate_result(job, value: dict) -> E2ETiming | E2EDraft:
         result.accessToken = None
         result.models = {**result.models, "swarmInput": [track.model_dump() for track in job.payload.tracks]}
     else:
-        if result.summary.get("taskId") != job.payload.taskId or len({row.id for row in result.rows}) != len(result.rows):
+        if result.summary.get("taskId") != job.payload.taskId:
             raise ValueError("shared E2E draft ownership differs")
-        if any(row.lane not in lanes or not math.isfinite(row.startSeconds) or not math.isfinite(row.endSeconds)
-               or row.startSeconds < 0 for row in result.rows):
-            raise ValueError("shared E2E draft clock or lane differs")
+        result.validate_rows(lanes)
         preserved = job.payload.options.preserveRows if job.payload.options else None
         if preserved is not None:
             expected = {row.rowId: row for row in preserved}

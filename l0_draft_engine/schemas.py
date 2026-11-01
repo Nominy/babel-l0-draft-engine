@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 import math
 import re
 import unicodedata
@@ -132,6 +133,15 @@ class DraftResponse(BaseModel):
     rows: list[DraftRow] = Field(min_length=1)
     summary: dict[str, object]
     models: dict[str, object]
+
+    def validate_rows(self, lanes: Collection[str]) -> None:
+        """Reject untrusted rows outside ``lanes``, with non-finite or negative clocks, or reused IDs."""
+        if any(row.lane not in lanes or not math.isfinite(row.startSeconds)
+               or not math.isfinite(row.endSeconds) or row.startSeconds < 0
+               for row in self.rows):
+            raise ValueError("draft rows must have finite nonnegative timestamps and declared lanes")
+        if len({row.id for row in self.rows}) != len(self.rows):
+            raise ValueError("draft row IDs must be unique")
 
 
 class TranscriptionToken(BaseModel):

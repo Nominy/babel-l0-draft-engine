@@ -686,13 +686,7 @@ def _validated_result(job: Job, value: dict[str, object], require_current_releas
         result = DraftResponse.model_validate(value)
         if require_current_release and result.models.get("release") != RELEASE_ID:
             raise ValueError("draft result belongs to an outdated release")
-        lanes = {track.lane for track in job.payload.tracks}
-        if any(row.lane not in lanes or not math.isfinite(row.startSeconds)
-               or not math.isfinite(row.endSeconds) or row.startSeconds < 0
-               for row in result.rows):
-            raise ValueError("draft rows must have finite nonnegative timestamps and declared lanes")
-        if len({row.id for row in result.rows}) != len(result.rows):
-            raise ValueError("draft row IDs must be unique")
+        result.validate_rows({track.lane for track in job.payload.tracks})
         return result
     result = TranscriptionResponse.model_validate(value)
     if require_current_release:
