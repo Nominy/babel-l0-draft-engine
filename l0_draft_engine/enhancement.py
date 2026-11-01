@@ -12,6 +12,7 @@ import math
 from pathlib import Path
 import secrets
 import struct
+import sys
 from typing import Annotated, Literal, TypeVar
 
 from fastapi import HTTPException, Request
@@ -190,6 +191,16 @@ async def read_multipart(request: Request) -> FormData:
         raise
 
 
+def _finite_float32(block: bytes) -> bool:
+    """Whether every little-endian float32 sample in ``block`` is finite."""
+    # A per-sample Python scan stalls the event loop for seconds on long uploads. Summing
+    # in C is fast; NaN or +/-inf in any sample makes the float64 sum non-finite, so a
+    # finite sum proves every sample finite. Anything else gets the exact scan.
+    if sys.byteorder == "little" and not len(block) % 4 and math.isfinite(sum(memoryview(block).cast("f"))):
+        return True
+    return all(math.isfinite(sample) for (sample,) in struct.iter_unpack("<f", block))
+
+
 def _validate_wav(path: Path, identity: TrackIdentity, *, output: bool) -> None:
     size = path.stat().st_size
     with path.open("rb") as stream:
@@ -236,7 +247,7 @@ def _validate_wav(path: Path, identity: TrackIdentity, *, output: bool) -> None:
             remaining = length
             while remaining:
                 block = stream.read(min(COPY_BYTES, remaining))
-                if not block or any(not math.isfinite(sample[0]) for sample in struct.iter_unpack("<f", block)):
+                if not block or not _finite_float32(block):
                     raise ValueError("source WAV contains invalid float samples")
                 remaining -= len(block)
 
