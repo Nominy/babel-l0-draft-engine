@@ -45,7 +45,7 @@ def timing(task="task"):
 
 
 @asynccontextmanager
-async def environment(tmp_path, handler=None, queue_seconds=60):
+async def environment(tmp_path, handler=None, queue_seconds=60, **changes):
     def unavailable(request):
         assert request.url.path == "/v1/e2e/capabilities", "incompatible service received an upload"
         return httpx.Response(502)
@@ -55,8 +55,8 @@ async def environment(tmp_path, handler=None, queue_seconds=60):
         # host (a 2s lease was reached); only tests about a never-leased queue shorten queue_seconds.
         app = create_app(CoordinatorSettings(backend_urls=("http://legacy",), e2e_backend_urls=("http://official",),
             e2e_model=MODEL, cache_dir=tmp_path, require_current_release=True,
-            max_track_bytes=4096, max_request_bytes=12000, queue_seconds=queue_seconds, lease_seconds=60,
-            request_timeout_seconds=180), client=upstream)
+            max_track_bytes=4096, max_request_bytes=12000, queue_seconds=queue_seconds,
+            **{"lease_seconds": 60, "request_timeout_seconds": 180, **changes}), client=upstream)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
             yield app, client
 
@@ -178,6 +178,28 @@ async def test_uncertain_official_post_is_not_replayed_on_donor(tmp_path):
         assert response.status_code == 503
         assert "uncertain" in response.json()["detail"]
         assert (await client.post("/v1/workers/lease", json=donor, headers=RELEASE_HEADERS)).status_code == 204
+
+
+@pytest.mark.anyio
+async def test_duplicate_upload_outliving_its_wait_answers_503(tmp_path):
+    started, release = asyncio.Event(), asyncio.Event()
+    async def official(request):
+        if request.url.path.endswith("capabilities"):
+            return httpx.Response(200, json=MODEL.capability())
+        if request.url.path.endswith("transcribe"):
+            started.set()
+        await release.wait()  # The admitted POST stalls, then its reconciliation lookup outlives the deadline.
+        return httpx.Response(404)
+    async with environment(tmp_path, official, queue_seconds=.1, lease_seconds=.1,
+                           request_timeout_seconds=.5) as (_, client):
+        first = asyncio.create_task(upload(client))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            duplicate = await upload(client)
+            assert duplicate.status_code == 503, duplicate.text
+        finally:
+            release.set()
+            assert (await first).status_code == 503
 
 
 @pytest.mark.anyio

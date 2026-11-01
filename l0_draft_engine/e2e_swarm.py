@@ -382,7 +382,10 @@ def mount_routes(service, state, settings, transport):
                     existing, future = flights[key]
                     if existing != identity:
                         raise HTTPException(409, "task already has different in-flight Original input")
-                    result = await asyncio.wait_for(asyncio.shield(future), settings.request_timeout_seconds)
+                    try:
+                        result = await asyncio.wait_for(asyncio.shield(future), settings.request_timeout_seconds)
+                    except asyncio.TimeoutError as exc:
+                        raise HTTPException(503, "shared E2E request timed out") from exc
                     if result is None:
                         raise HTTPException(503, "shared E2E request failed")
                     return result.model_copy(update={"accessToken": token}).model_dump(exclude_none=True)
