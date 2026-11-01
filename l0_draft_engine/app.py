@@ -2,11 +2,11 @@ from __future__ import annotations
 from .release_middleware import InferenceReleaseMiddleware
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
@@ -18,17 +18,18 @@ from .config import Settings
 from .engine import DraftEngine, DraftInputError, ModelUnavailableError
 from .browser_engine import BrowserDraftEngine
 from .http_common import (
-    BodyLimitMiddleware, BodyTooLarge, check_content_length, copy_wav_upload, parse_draft_form,
-    parse_request_id,
+    BodyLimitMiddleware, check_content_length, copy_wav_upload, parse_draft_form, parse_request_id,
+    read_form,
 )
 from .inference_release import RELEASE_HEADER
-from .inference_queue import DuplicateRequestIdError, InferenceQueue
+from .inference_queue import DuplicateRequestIdError, InferenceQueue, QueueTicket
 from .schemas import DraftResponse, DraftTimingRequest, TranscriptionResponse
 from .enhancement import (
     EnhancementPayload, EnhancementResponse, copy_audio, parse_multipart, read_multipart,
 )
 
 
+T = TypeVar("T")
 ALLOWED_ORIGIN_RE = r"^(?:https://dashboard\.babel\.audio|https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?)$"
 
 
@@ -38,16 +39,16 @@ class _EventLoopAdmissionGate:
         self._inflight = 0
         self._loop: asyncio.AbstractEventLoop | None = None
 
-    def try_acquire(self) -> bool:
+    def acquire(self) -> None:
+        """Take one in-flight slot, or reject the request with 429."""
         loop = asyncio.get_running_loop()
         if self._loop is not loop:
             if self._inflight:
                 raise RuntimeError("admission gate used from multiple event loops")
             self._loop = loop
         if self._inflight >= self._capacity:
-            return False
+            raise HTTPException(429, "too many in-flight requests", headers={"Retry-After": "5"})
         self._inflight += 1
-        return True
 
     def release(self) -> None:
         if asyncio.get_running_loop() is not self._loop:
@@ -72,11 +73,26 @@ async def _finish_cancelled_worker(task: asyncio.Task[Any]) -> None:
             pass
 
 
+async def _shielded(work: Awaitable[T]) -> T:
+    """Await ``work`` to completion even when cancelled, then propagate the cancellation."""
+    task = asyncio.ensure_future(work)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await _finish_cancelled_worker(task)
+        raise
+
+
 async def _close_uploads(uploads: list[StarletteUploadFile]) -> None:
     await asyncio.gather(
         *(upload.close() for upload in uploads),
         return_exceptions=True,
     )
+
+
+def _require_local_proxy(request: Request) -> None:
+    if request.headers.get("x-babel-local-engine") != "1":
+        raise HTTPException(403, "local proxy header is required")
 
 
 def create_app(
@@ -123,6 +139,27 @@ def create_app(
     service.state.engine = resolved_engine
     service.state.inference_queue = inference_queue
 
+    async def run_inference(request_id: str, call: Callable[[QueueTicket], T]) -> T:
+        """Run ``call`` off the event loop once this request reaches the head of the FIFO queue."""
+        try:
+            ticket = inference_queue.register(request_id)
+        except DuplicateRequestIdError as exc:
+            raise HTTPException(409, "request ID is already registered") from exc
+        try:
+            await ticket.ready.wait()
+            worker = asyncio.create_task(run_in_threadpool(call, ticket))
+        except BaseException:
+            inference_queue.abandon(ticket)
+            raise
+        try:
+            return await _shielded(worker)
+        except DraftInputError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except ModelUnavailableError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        finally:
+            inference_queue.complete(ticket)
+
     @service.get("/health")
     def health() -> dict[str, object]:
         return resolved_engine.health()
@@ -136,30 +173,14 @@ def create_app(
 
     @service.post("/v1/transcribe", response_model=TranscriptionResponse)
     async def transcribe(request: Request) -> TranscriptionResponse:
-        if request.headers.get("x-babel-local-engine") != "1":
-            raise HTTPException(status_code=403, detail="local proxy header is required")
+        _require_local_proxy(request)
         request_id = parse_request_id(request)
         check_content_length(request, resolved_settings.max_request_bytes)
-        if not admission_gate.try_acquire():
-            raise HTTPException(
-                status_code=429,
-                detail="too many in-flight requests",
-                headers={"Retry-After": "5"},
-            )
-
+        admission_gate.acquire()
         uploads: list[StarletteUploadFile] = []
         try:
             with resolved_engine.model_session():
-                try:
-                    form = await request.form()
-                except BodyTooLarge:
-                    raise
-                except HTTPException:
-                    raise
-                except Exception as exc:
-                    raise HTTPException(
-                        status_code=400, detail="invalid multipart request"
-                    ) from exc
+                form = await read_form(request)
                 uploads = [
                     value
                     for _, value in form.multi_items()
@@ -167,10 +188,9 @@ def create_app(
                 ]
                 payload, _, files = parse_draft_form(form)
                 with tempfile.TemporaryDirectory(prefix="babel-local-engine-") as temporary:
-                    directory = Path(temporary)
                     paths: dict[str, Path] = {}
                     for index, track in enumerate(payload.tracks):
-                        destination = directory / f"track-{index}.wav"
+                        destination = Path(temporary) / f"track-{index}.wav"
                         upload = files[track.fieldName]
                         await copy_wav_upload(
                             upload,
@@ -181,60 +201,23 @@ def create_app(
                         await upload.close()
                         uploads.remove(upload)
                         paths[track.lane] = destination
-
-                    try:
-                        ticket = inference_queue.register(request_id)
-                    except DuplicateRequestIdError as exc:
-                        raise HTTPException(
-                            status_code=409, detail="request ID is already registered"
-                        ) from exc
-                    try:
-                        await ticket.ready.wait()
-                    except BaseException:
-                        inference_queue.abandon(ticket)
-                        raise
-
-                    try:
-                        worker = asyncio.create_task(
-                            run_in_threadpool(resolved_engine.transcribe, payload, paths)
-                        )
-                    except BaseException:
-                        inference_queue.abandon(ticket)
-                        raise
-                    try:
-                        try:
-                            return await asyncio.shield(worker)
-                        except asyncio.CancelledError as exc:
-                            await _finish_cancelled_worker(worker)
-                            raise exc
-                    except DraftInputError as exc:
-                        raise HTTPException(status_code=422, detail=str(exc)) from exc
-                    except ModelUnavailableError as exc:
-                        raise HTTPException(status_code=503, detail=str(exc)) from exc
-                    finally:
-                        if worker.done():
-                            inference_queue.complete(ticket)
+                    return await run_inference(
+                        request_id, lambda _ticket: resolved_engine.transcribe(payload, paths)
+                    )
         finally:
             try:
-                cleanup = asyncio.create_task(_close_uploads(uploads))
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError as exc:
-                    await _finish_cancelled_worker(cleanup)
-                    raise exc
+                await _shielded(_close_uploads(uploads))
             finally:
                 admission_gate.release()
 
     @service.post("/v1/enhance", response_class=EnhancementResponse)
     async def enhance(request: Request) -> EnhancementResponse:
-        if request.headers.get("x-babel-local-engine") != "1":
-            raise HTTPException(403, "local proxy header is required")
+        _require_local_proxy(request)
         if not isinstance(resolved_engine, BrowserDraftEngine):
             raise HTTPException(503, "enhancement requires the trusted WebGPU runtime")
         request_id = parse_request_id(request)
         check_content_length(request, resolved_settings.max_request_bytes)
-        if not admission_gate.try_acquire():
-            raise HTTPException(429, "too many in-flight requests", headers={"Retry-After": "5"})
+        admission_gate.acquire()
         uploads: list[StarletteUploadFile] = []
         temporary = None
         handed_off = False
@@ -246,12 +229,7 @@ def create_app(
                 return
             cleaned = True
             try:
-                closing = asyncio.create_task(_close_uploads(uploads))
-                try:
-                    await asyncio.shield(closing)
-                except asyncio.CancelledError as exc:
-                    await _finish_cancelled_worker(closing)
-                    raise exc
+                await _shielded(_close_uploads(uploads))
             finally:
                 try:
                     if temporary is not None:
@@ -273,36 +251,11 @@ def create_app(
                                  max_seconds=resolved_settings.max_audio_seconds)
                 paths[track.fieldName] = path
                 outputs[track.fieldName] = directory / f"enhanced-{index}.wav"
-            try:
-                ticket = inference_queue.register(request_id)
-            except DuplicateRequestIdError as exc:
-                raise HTTPException(409, "request ID is already registered") from exc
-            try:
-                await ticket.ready.wait()
-            except BaseException:
-                inference_queue.abandon(ticket)
-                raise
             loop = asyncio.get_running_loop()
-            try:
-                worker = asyncio.create_task(run_in_threadpool(
-                    resolved_engine.enhance, payload, paths, outputs,
-                    lambda update: loop.call_soon_threadsafe(inference_queue.update_progress, ticket, update),
-                ))
-            except BaseException:
-                inference_queue.abandon(ticket)
-                raise
-            try:
-                try:
-                    result = await asyncio.shield(worker)
-                except asyncio.CancelledError as exc:
-                    await _finish_cancelled_worker(worker)
-                    raise exc
-            except DraftInputError as exc:
-                raise HTTPException(422, str(exc)) from exc
-            except ModelUnavailableError as exc:
-                raise HTTPException(503, str(exc)) from exc
-            finally:
-                inference_queue.complete(ticket)
+            result = await run_inference(request_id, lambda ticket: resolved_engine.enhance(
+                payload, paths, outputs,
+                lambda update: loop.call_soon_threadsafe(inference_queue.update_progress, ticket, update),
+            ))
             response = EnhancementResponse(payload, result, outputs, cleanup)
             handed_off = True
             return response
@@ -312,40 +265,14 @@ def create_app(
 
     @service.post("/v1/draft", response_model=DraftResponse)
     async def draft(request: Request, body: DraftTimingRequest) -> DraftResponse:
-        if request.headers.get("x-babel-local-engine") != "1":
-            raise HTTPException(status_code=403, detail="local proxy header is required")
+        _require_local_proxy(request)
         request_id = parse_request_id(request)
-        if not admission_gate.try_acquire():
-            raise HTTPException(
-                status_code=429, detail="too many in-flight requests",
-                headers={"Retry-After": "5"},
-            )
+        admission_gate.acquire()
         try:
             with resolved_engine.model_session():
-                try:
-                    ticket = inference_queue.register(request_id)
-                except DuplicateRequestIdError as exc:
-                    raise HTTPException(status_code=409, detail="request ID is already registered") from exc
-                try:
-                    await ticket.ready.wait()
-                except BaseException:
-                    inference_queue.abandon(ticket)
-                    raise
-                worker = asyncio.create_task(run_in_threadpool(
-                    resolved_engine.draft, body.timing, body.options
-                ))
-                try:
-                    try:
-                        return await asyncio.shield(worker)
-                    except asyncio.CancelledError as exc:
-                        await _finish_cancelled_worker(worker)
-                        raise exc
-                except DraftInputError as exc:
-                    raise HTTPException(status_code=422, detail=str(exc)) from exc
-                except ModelUnavailableError as exc:
-                    raise HTTPException(status_code=503, detail=str(exc)) from exc
-                finally:
-                    inference_queue.complete(ticket)
+                return await run_inference(
+                    request_id, lambda _ticket: resolved_engine.draft(body.timing, body.options)
+                )
         finally:
             admission_gate.release()
 
