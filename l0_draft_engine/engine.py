@@ -170,13 +170,8 @@ class DraftEngine:
                 self._unload_models()
 
     def _load_asr(self) -> Any:
-        try:
-            return GigaAMRecognizer(
-                self.settings.gigaam_model_path,
-                self.settings.device,
-            )
-        except Exception as exc:
-            raise ModelUnavailableError(f"cannot initialize GigaAM: {exc}") from exc
+        # _get_asr wraps load failures in ModelUnavailableError.
+        return GigaAMRecognizer(self.settings.gigaam_model_path, self.settings.device)
 
     def _load_formatter(self) -> PunctuationFormatter:
         return PunctuationFormatter(
@@ -364,16 +359,18 @@ class DraftEngine:
             lane: [(word.start + word.end) / 2 for word in words]
             for lane, words in words_by_lane.items()
         }
+
+        def words_between(lane: str, start: float, end: float) -> tuple[str, ...]:
+            midpoints = midpoints_by_lane[lane]
+            left, right = bisect_left(midpoints, start), bisect_left(midpoints, end)
+            return tuple(word.surface for word in words_by_lane[lane][left:right])
+
+        candidates: list[RowCandidate] = []
         preserved = payload.options.preserveRows if payload.options is not None else None
         if preserved is not None:
-            candidates: list[RowCandidate] = []
             for row in preserved:
                 lane = row.speakerKey
-                lane_words = words_by_lane[lane]
-                midpoints = midpoints_by_lane[lane]
-                left = bisect_left(midpoints, row.startSeconds)
-                right = bisect_left(midpoints, row.endSeconds)
-                words = tuple(word.surface for word in lane_words[left:right])
+                words = words_between(lane, row.startSeconds, row.endSeconds)
                 fallback = None
                 existing = _apply_backchannel_prior(row.text.strip())
                 if MARKUP_RE.search(existing):
@@ -388,16 +385,9 @@ class DraftEngine:
                 sample_rate = tracks[lane].sample_rate
                 start_sample = round(row.startSeconds * sample_rate)
                 end_sample = max(start_sample + 1, round(row.endSeconds * sample_rate))
-                segment = Segment(
-                    id=row.rowId,
-                    lane=lane,
-                    start_sample=start_sample,
-                    end_sample=end_sample,
-                    sample_rate=sample_rate,
-                )
                 candidates.append(
                     RowCandidate(
-                        segment=segment,
+                        segment=Segment(row.rowId, lane, start_sample, end_sample, sample_rate),
                         words=words,
                         track_sha256=tracks[lane].pcm_sha256,
                         output_id=row.rowId,
@@ -409,27 +399,15 @@ class DraftEngine:
                 )
             return candidates
 
-        candidates = []
         for track_spec in payload.tracks:
             lane = track_spec.lane
-            lane_words = words_by_lane[lane]
-            if not lane_words:
+            if not words_by_lane[lane]:
                 continue
-            midpoints = midpoints_by_lane[lane]
-            lane_candidates: list[RowCandidate] = []
-            for segment in coarse_by_lane[lane]:
-                left = bisect_left(midpoints, segment.start_seconds)
-                right = bisect_left(midpoints, segment.end_seconds)
-                words = tuple(word.surface for word in lane_words[left:right])
-                if not words:
-                    continue
-                lane_candidates.append(
-                    RowCandidate(
-                        segment,
-                        words,
-                        tracks[lane].pcm_sha256,
-                    )
-                )
+            lane_candidates = [
+                RowCandidate(segment, words, tracks[lane].pcm_sha256)
+                for segment in coarse_by_lane[lane]
+                if (words := words_between(lane, segment.start_seconds, segment.end_seconds))
+            ]
             if not lane_candidates:
                 raise DraftInputError(
                     f"S2 segmentation contained no ASR words for lane {lane}"
