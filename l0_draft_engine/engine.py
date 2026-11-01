@@ -35,6 +35,7 @@ from .schemas import (
     DraftPayload,
     DraftResponse,
     DraftRow,
+    PreserveRow,
     TimingSegment,
     TranscriptionResponse,
     TranscriptionToken,
@@ -67,11 +68,8 @@ class RowCandidate:
     segment: Segment
     words: tuple[str, ...]
     track_sha256: str
-    output_id: str | None = None
-    output_start_seconds: float | None = None
-    output_end_seconds: float | None = None
     fallback_text: str | None = None
-    preserve_order: int | None = None
+    preserved: PreserveRow | None = None
 
 
 class DraftEngine:
@@ -390,11 +388,8 @@ class DraftEngine:
                         segment=Segment(row.rowId, lane, start_sample, end_sample, sample_rate),
                         words=words,
                         track_sha256=tracks[lane].pcm_sha256,
-                        output_id=row.rowId,
-                        output_start_seconds=row.startSeconds,
-                        output_end_seconds=row.endSeconds,
                         fallback_text=fallback,
-                        preserve_order=row.index,
+                        preserved=row,
                     )
                 )
             return candidates
@@ -636,7 +631,7 @@ class DraftEngine:
             inference_finished = time.perf_counter()
 
         if options is not None and options.preserveRows is not None:
-            candidates = sorted(candidates, key=lambda candidate: candidate.preserve_order or 0)
+            candidates = sorted(candidates, key=lambda candidate: candidate.preserved.index)
         else:
             lane_order = {track.lane: index for index, track in enumerate(timing.tracks)}
             candidates = sorted(
@@ -649,36 +644,30 @@ class DraftEngine:
             )
         rows: list[DraftRow] = []
         for candidate in candidates:
-            segment = candidate.segment
-            if candidate.output_id is not None:
-                row_id = candidate.output_id
-            else:
-                row_id = str(
-                    uuid.uuid5(
-                        ROW_NAMESPACE,
-                        "|".join(
-                            (
-                                payload.taskId,
-                                segment.lane,
-                                candidate.track_sha256,
-                                str(segment.start_sample),
-                                str(segment.end_sample),
-                            )
-                        ),
-                    )
-                )
+            segment, preserved = candidate.segment, candidate.preserved
             rows.append(
                 DraftRow(
-                    id=row_id,
+                    id=preserved.rowId if preserved is not None else str(
+                        uuid.uuid5(
+                            ROW_NAMESPACE,
+                            "|".join(
+                                (
+                                    payload.taskId,
+                                    segment.lane,
+                                    candidate.track_sha256,
+                                    str(segment.start_sample),
+                                    str(segment.end_sample),
+                                )
+                            ),
+                        )
+                    ),
                     lane=segment.lane,
                     startSeconds=(
-                        candidate.output_start_seconds
-                        if candidate.output_start_seconds is not None
+                        preserved.startSeconds if preserved is not None
                         else round(segment.start_seconds, 6)
                     ),
                     endSeconds=(
-                        candidate.output_end_seconds
-                        if candidate.output_end_seconds is not None
+                        preserved.endSeconds if preserved is not None
                         else round(segment.end_seconds, 6)
                     ),
                     text=formatted[segment.id],
