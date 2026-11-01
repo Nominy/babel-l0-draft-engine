@@ -281,11 +281,7 @@ def mount_routes(service, state, settings, transport):
             completed = True
             return result
         finally:
-            if not job.result.done():
-                state.fail(job)
-            state.finish(job, completed=completed)
-            if job.io_task is not None:
-                job.io_task.cancel()
+            state.retire(job, completed=completed)
             async with job.io_lock:
                 pass
 

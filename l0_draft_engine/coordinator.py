@@ -637,6 +637,17 @@ class Coordinator:
             self.completed[job.request_id] = (time.monotonic() + 45, job.owner_digest)
         self.prune()
 
+    def retire(self, job: Job, *, completed: bool) -> None:
+        """End an owner request that held audio: fail any open lease and cancel lease I/O.
+
+        Callers then take ``job.io_lock`` before deleting the job's audio."""
+        if self.jobs.get(job.job_id) is job:
+            self.fail(job)
+            self.finish(job, completed=completed)
+        if job.io_task is not None:
+            # A stalled volunteer upload/download must not hold the owner's admission or audio.
+            job.io_task.cancel()
+
     def authenticate(self, worker_id: str, token: str) -> Worker:
         worker = self.workers.get(worker_id)
         if worker is None or not secrets.compare_digest(worker.token, token):
@@ -1181,13 +1192,8 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                 return
             cleaned = True
             try:
-                if job is not None and state.jobs.get(job.job_id) is job:
-                    state.fail(job)
-                    state.finish(job, completed=completed)
-                if job is not None and job.io_task is not None:
-                    # A stalled volunteer upload/download must not hold cancelled
-                    # owner admission or temporary audio indefinitely.
-                    job.io_task.cancel()
+                if job is not None:
+                    state.retire(job, completed=completed)
                 if temporary is not None:
                     if job is None:
                         temporary.cleanup()
