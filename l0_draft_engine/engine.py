@@ -318,15 +318,15 @@ class DraftEngine:
                         end_limit = segment.end_seconds + 0.5 / track.sample_rate
                         for word in model.transcribe(segment_path):
                             start, end = offset + word.start, offset + word.end
+                            clamped = min(end, segment.end_seconds)
                             if (
                                 word.surface
                                 and math.isfinite(start)
                                 and math.isfinite(end)
-                                and segment.start_seconds <= start < end <= end_limit
+                                and segment.start_seconds <= start < clamped
+                                and end <= end_limit
                             ):
-                                end = min(end, segment.end_seconds)
-                                if start < end:
-                                    words.append(Word(start, end, word.surface))
+                                words.append(Word(start, clamped, word.surface))
         except Exception as exc:
             raise ModelUnavailableError(
                 f"ASR failed for lane {track.lane}: {exc}"
