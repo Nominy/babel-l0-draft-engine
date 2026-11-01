@@ -884,3 +884,17 @@ async def test_oversized_result_is_rejected_before_reading_and_worker_can_finish
         assert (await complete(client, worker, leased, payload())).status_code == 200
         assert (await pending).status_code == 200
         assert_clean(app, job)
+
+
+@pytest.mark.anyio
+async def test_worker_registry_is_bounded_and_prunes_idle_workers_first(tmp_path: Path) -> None:
+    async with environment(tmp_path, max_workers=2, worker_idle_seconds=0.05) as (_, client):
+        await register(client)
+        await register(client)
+        full = await client.post("/v1/workers/register", headers=RELEASE_HEADERS, json={
+            "modelBundleSchema": "babel-browser-model-bundle-v3", "modelRelease": RELEASE_ID, "protocolVersion": 3,
+        })
+        assert full.status_code == 503
+        assert full.headers["Retry-After"]
+        await asyncio.sleep(0.1)
+        await register(client)

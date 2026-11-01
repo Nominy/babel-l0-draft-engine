@@ -100,6 +100,7 @@ POSITIVE_ENV = {
     "backend_timeout_seconds": "COORDINATOR_BACKEND_TIMEOUT_SECONDS",
     "request_timeout_seconds": "COORDINATOR_REQUEST_SECONDS",
     "cache_max_bytes": "COORDINATOR_CACHE_MAX_BYTES",
+    "max_workers": "COORDINATOR_MAX_WORKERS",
 }
 
 
@@ -117,6 +118,7 @@ class CoordinatorSettings:
     queue_seconds: float = 15.0
     lease_seconds: float = 480.0
     worker_idle_seconds: float = 45.0
+    max_workers: int = 256
     backend_timeout_seconds: float = 900.0
     request_timeout_seconds: float = 895.0  # below the public Apache 900-second timeout
     cache_dir: Path = field(default_factory=lambda: Path.home() / ".cache" / "babel" / "timing")
@@ -141,6 +143,8 @@ class CoordinatorSettings:
             raise ValueError("request timeout must leave time for official inference and swarm fallback")
         if not 0 < self.cache_max_bytes <= 4 * 1024**3:
             raise ValueError("cache_max_bytes must be between 1 byte and 4 GiB")
+        if self.max_workers <= 0:
+            raise ValueError("max_workers must be positive")
         if not _http_urls(self.e2e_backend_urls):
             raise ValueError("e2e_backend_urls must contain HTTP(S) base URLs")
 
@@ -986,6 +990,8 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         if body.e2eModel is not None and body.e2eModel != resolved.e2e_model:
             raise HTTPException(426, "coordinator is not configured for this L0 replacement model")
         state.prune()
+        if len(state.workers) >= resolved.max_workers:
+            raise HTTPException(503, "coordinator worker registry is full", headers={"Retry-After": "5"})
         worker_id = str(uuid.uuid4())
         token = secrets.token_urlsafe(32)
         state.workers[worker_id] = Worker(

@@ -10,6 +10,8 @@ All uncached operations try official services before the volunteer swarm. Offici
 
 Successful validated work updates an in-memory per-operation throughput average (audio seconds per elapsed second, or draft tokens per second; 75% previous / 25% newest). Official endpoints use that ranking, retaining configured order for equal/unmeasured capacity. Swarm polls prefer a strictly faster compatible idle worker that polled within three seconds; unavailable, busy, stale, undersized, wrong-model and same-client workers cannot block another eligible worker. No client-declared GPU speed is trusted.
 
+Worker registration is bounded: `COORDINATOR_MAX_WORKERS` (default 256) caps registered workers after idle workers are pruned; further registrations return HTTP 503 with `Retry-After`.
+
 The finite owner deadline reserves up to the configured swarm queue-plus-lease duration, capped at half the remaining time. Official attempts share the earlier phase so one stalled endpoint cannot consume every fallback opportunity. Transport failures, invalid results, HTTP 408/429 and server errors allow fallback; ordinary input-validation errors are not retried through the swarm.
 
 ### Managed deployments and home maintenance
