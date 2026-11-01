@@ -18,6 +18,8 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from .pipeline import (
     AudioTrack,
     EngineError as L0EngineError,
@@ -555,14 +557,18 @@ class DraftEngine:
     def draft(self, timing: TranscriptionResponse, options: DraftOptions | None = None) -> DraftResponse:
         started = time.perf_counter()
         # The payload validates lane and preserved-row identities against the timing.
-        task_id = DraftPayload(
-            taskId=timing.taskId,
-            tracks=[
-                {"lane": track.lane, "fieldName": f"audio:{index}"}
-                for index, track in enumerate(timing.tracks)
-            ],
-            options=options,
-        ).taskId
+        try:
+            task_id = DraftPayload(
+                taskId=timing.taskId,
+                tracks=[
+                    {"lane": track.lane, "fieldName": f"audio:{index}"}
+                    for index, track in enumerate(timing.tracks)
+                ],
+                options=options,
+            ).taskId
+        except ValidationError as exc:
+            detail = "; ".join(error["msg"] for error in exc.errors(include_url=False))
+            raise DraftInputError(f"draft options do not match the timing: {detail}") from exc
         preserved = options.preserveRows if options is not None else None
         with self.model_session(), self._gpu_lock:
             inference_started = time.perf_counter()

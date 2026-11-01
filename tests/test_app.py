@@ -411,6 +411,30 @@ async def test_draft_requires_proxy_header() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("mutate", ["unknown-preserved-lane", "duplicate-timing-lane"])
+async def test_draft_rejects_options_that_do_not_match_the_timing(mutate: str) -> None:
+    class Formatter:
+        def format_rows(self, rows):
+            return [" ".join(row) for row in rows]
+
+    engine = DraftEngine(Settings(device="cpu", model_idle_seconds=0), formatter_factory=Formatter)
+    body = timing_payload()
+    if mutate == "unknown-preserved-lane":
+        body["options"] = {"preserveRows": [{
+            "rowId": "row-1", "speakerKey": "speaker-3", "startSeconds": 0.0,
+            "endSeconds": 0.1, "text": "старое", "index": 0,
+        }]}
+    else:
+        body["timing"]["tracks"][1]["lane"] = "speaker-1"
+    app = create_app(Settings(), engine)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+    ) as client:
+        response = await client.post("/v1/draft", json=body, headers=PROXY_HEADERS)
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.anyio
 async def test_concurrent_draft_requests_wait_and_execute_one_at_a_time() -> None:
     settings = Settings()
     engine = FakeEngine(hold_first_draft=True)
