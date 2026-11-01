@@ -170,7 +170,7 @@ def validate_result(job, value: dict) -> E2ETiming | E2EDraft:
 
 def mount_routes(service, state, settings, transport):
     # Imported after coordinator classes exist; the replacement uses the same lease registry.
-    from .coordinator import Job, TimingCache, _access_token, _timing_key
+    from .coordinator import Job, TimingCache, _access_token, _timing_key, _token_digest, until_disconnect
 
     cache = TimingCache(settings.cache_dir, settings.cache_max_bytes,
                         response_model=E2ETiming, release_id=None, namespace="e2e-v2")
@@ -232,10 +232,7 @@ def mount_routes(service, state, settings, transport):
                         payload = {"taskId": job.payload.taskId, "tracks": [
                             {"lane": track.lane, "fieldName": track.fieldName} for track in job.payload.tracks]}
                         with ExitStack() as streams:
-                            files = {track.fieldName: (job.filenames[track.fieldName],
-                                     streams.enter_context(job.paths[track.fieldName].open("rb")), "audio/wav")
-                                     for track in job.payload.tracks}
-                            response = await transport.post(f"{base}/v1/e2e/transcribe", files=files,
+                            response = await transport.post(f"{base}/v1/e2e/transcribe", files=job.upload_files(streams),
                                 data={"payload": json.dumps(payload)}, headers=headers(job.payload.e2eModel, token, job.request_id),
                                 timeout=remaining)
                     else:
@@ -278,21 +275,12 @@ def mount_routes(service, state, settings, transport):
             if result is None:
                 raise HTTPException(503, "no compatible swarm worker completed the L0 replacement request")
             return result
-        async def disconnected():
-            while (await request.receive())["type"] != "http.disconnect":
-                pass
-        work, disconnect = asyncio.create_task(execute()), asyncio.create_task(disconnected())
         completed = False
         try:
-            done, _ = await asyncio.wait((work, disconnect), return_when=asyncio.FIRST_COMPLETED)
-            if disconnect in done:
-                raise HTTPException(499, "L0 replacement owner disconnected")
-            result = await work
+            result = await until_disconnect(request, execute(), "L0 replacement owner disconnected")
             completed = True
             return result
         finally:
-            work.cancel(); disconnect.cancel()
-            await asyncio.gather(work, disconnect, return_exceptions=True)
             if not job.result.done():
                 state.fail(job)
             state.finish(job, completed=completed)
@@ -337,26 +325,22 @@ def mount_routes(service, state, settings, transport):
     async def draft(request: Request, body: E2ETaskBody):
         model, token = admitted(request), _access_token(request)
         timing = owned_timing(body.taskId, token, model)
-        if state.inflight >= settings.max_inflight_requests:
-            raise HTTPException(429, "too many in-flight requests")
-        if body.options and body.options.preprocessing not in (None, "raw"):
-            raise HTTPException(422, "shared E2E only accepts Original audio")
+        state.admit(retry_after=False)
         try:
-            tracks = [E2ETrackSpec.model_validate(track) for track in timing.models["swarmInput"]]
-            if body.options and body.options.preserveRows:
-                rows = body.options.preserveRows
-                if len({row.rowId for row in rows}) != len(rows) or any(row.speakerKey not in {t.lane for t in tracks} for row in rows):
-                    raise ValueError("invalid preserved row identities")
-            payload = E2EPayload(taskId=body.taskId, tracks=tracks, e2eModel=model,
-                                 timing=timing.model_dump(exclude={"accessToken"}), options=body.options)
-        except (ValueError, KeyError) as exc:
-            raise HTTPException(422, "invalid shared E2E draft request") from exc
-        job = Job(parse_request_id(request), "e2e-draft", payload, "", {}, {}, {},
-                  asyncio.get_running_loop().create_future(), owner_digest=hashlib.sha256(token.encode()).hexdigest())
-        state.inflight += 1
-        try:
-            result = await dispatch(job, token, request)
-            return result.model_dump(exclude_none=True)
+            if body.options and body.options.preprocessing not in (None, "raw"):
+                raise HTTPException(422, "shared E2E only accepts Original audio")
+            try:
+                tracks = [E2ETrackSpec.model_validate(track) for track in timing.models["swarmInput"]]
+                if body.options and body.options.preserveRows:
+                    rows = body.options.preserveRows
+                    if len({row.rowId for row in rows}) != len(rows) or any(row.speakerKey not in {t.lane for t in tracks} for row in rows):
+                        raise ValueError("invalid preserved row identities")
+                payload = E2EPayload(taskId=body.taskId, tracks=tracks, e2eModel=model,
+                                     timing=timing.model_dump(exclude={"accessToken"}), options=body.options)
+            except (ValueError, KeyError) as exc:
+                raise HTTPException(422, "invalid shared E2E draft request") from exc
+            job = Job(parse_request_id(request), "e2e-draft", payload, owner_digest=_token_digest(token))
+            return (await dispatch(job, token, request)).model_dump(exclude_none=True)
         finally:
             state.inflight -= 1
 
@@ -365,9 +349,7 @@ def mount_routes(service, state, settings, transport):
         model, token = admitted(request), _access_token(request)
         request_id = parse_request_id(request)
         check_content_length(request, settings.max_request_bytes)
-        if state.inflight >= settings.max_inflight_requests:
-            raise HTTPException(429, "too many in-flight requests")
-        state.inflight += 1
+        state.admit(retry_after=False)
         try:
             with tempfile.TemporaryDirectory(prefix="babel-shared-e2e-") as directory:
                 form = await request.form()
@@ -411,10 +393,7 @@ def mount_routes(service, state, settings, transport):
                 future = asyncio.get_running_loop().create_future()
                 flights[key] = (identity, future)
                 try:
-                    job = Job(request_id, "e2e-transcribe", payload, "", paths,
-                              {field: path.name for field, path in paths.items()},
-                              {field: "audio/wav" for field in paths}, asyncio.get_running_loop().create_future(),
-                              owner_digest=key[1])
+                    job = Job(request_id, "e2e-transcribe", payload, paths=paths, owner_digest=key[1])
                     result = await dispatch(job, token, request)
                     cache.put(result, token, identity)
                     future.set_result(result)

@@ -14,6 +14,7 @@ from .release_middleware import InferenceReleaseMiddleware
 import asyncio
 from contextlib import ExitStack, asynccontextmanager
 from collections import OrderedDict, deque
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from functools import cached_property
 import hashlib
@@ -25,7 +26,7 @@ import re
 import secrets
 import tempfile
 import time
-from typing import Literal
+from typing import BinaryIO, Literal, TypeVar
 from urllib.parse import quote
 import uuid
 import wave
@@ -39,8 +40,8 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
 
 from .http_common import (
-    CHUNK_BYTES, BodyLimitMiddleware, BodyTooLarge, check_content_length, copy_wav_upload,
-    parse_draft_form, parse_request_id,
+    CHUNK_BYTES, BodyLimitMiddleware, check_content_length, copy_wav_upload,
+    parse_draft_form, parse_request_id, read_form,
 )
 from .schemas import DraftOptions, DraftPayload, DraftResponse, TranscriptionResponse
 from .enhancement import (
@@ -60,6 +61,9 @@ WORKER_BODY_BYTES = 16 * 1024 * 1024
 DEFAULT_LEASE_BYTES = 64 * 1024
 ACCESS_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
 RECENT_WORKER_POLL_SECONDS = 3.0
+# Coordinator-to-trusted-backend calls; request-scoped calls add X-Babel-Request-Id.
+BACKEND_HEADERS = {**RELEASE_HEADERS, "X-Babel-Local-Engine": "1"}
+T = TypeVar("T")
 
 
 def _positive_env(name: str, default: int) -> int:
@@ -67,6 +71,29 @@ def _positive_env(name: str, default: int) -> int:
     if value <= 0:
         raise ValueError(f"{name} must be positive")
     return value
+
+
+def _env_urls(raw: str) -> tuple[str, ...]:
+    return tuple(url.strip().rstrip("/") for url in raw.split(",") if url.strip())
+
+
+def _http_urls(urls: tuple[str, ...]) -> bool:
+    return all(httpx.URL(url).scheme in ("http", "https") and httpx.URL(url).host for url in urls)
+
+
+# Settings field -> environment variable holding a positive integer override.
+POSITIVE_ENV = {
+    "max_track_bytes": "COORDINATOR_MAX_TRACK_BYTES",
+    "max_request_bytes": "COORDINATOR_MAX_REQUEST_BYTES",
+    "max_inflight_requests": "COORDINATOR_MAX_INFLIGHT_REQUESTS",
+    "max_audio_seconds": "COORDINATOR_MAX_AUDIO_SECONDS",
+    "queue_seconds": "COORDINATOR_QUEUE_SECONDS",
+    "lease_seconds": "COORDINATOR_LEASE_SECONDS",
+    "worker_idle_seconds": "COORDINATOR_WORKER_IDLE_SECONDS",
+    "backend_timeout_seconds": "COORDINATOR_BACKEND_TIMEOUT_SECONDS",
+    "request_timeout_seconds": "COORDINATOR_REQUEST_SECONDS",
+    "cache_max_bytes": "COORDINATOR_CACHE_MAX_BYTES",
+}
 
 
 @dataclass(frozen=True)
@@ -93,10 +120,7 @@ class CoordinatorSettings:
     e2e_remote_key: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
-        if not self.backend_urls or any(
-            httpx.URL(url).scheme not in ("http", "https") or not httpx.URL(url).host
-            for url in self.backend_urls
-        ):
+        if not self.backend_urls or not _http_urls(self.backend_urls):
             raise ValueError("backend_urls must contain HTTP(S) base URLs")
         if self.max_track_bytes <= 0 or self.max_request_bytes <= 2 * self.max_track_bytes:
             raise ValueError("max_request_bytes must exceed two track limits")
@@ -110,9 +134,9 @@ class CoordinatorSettings:
             raise ValueError("request timeout must leave time for official inference and swarm fallback")
         if not 0 < self.cache_max_bytes <= 4 * 1024**3:
             raise ValueError("cache_max_bytes must be between 1 byte and 4 GiB")
-
-        if any(httpx.URL(url).scheme not in ("http", "https") or not httpx.URL(url).host for url in self.e2e_backend_urls):
+        if not _http_urls(self.e2e_backend_urls):
             raise ValueError("e2e_backend_urls must contain HTTP(S) base URLs")
+
     @classmethod
     def from_env(cls) -> CoordinatorSettings:
         urls = os.environ.get("COORDINATOR_BACKEND_URLS")
@@ -121,21 +145,11 @@ class CoordinatorSettings:
         key_file = os.environ.get("COORDINATOR_E2E_KEY_FILE")
         return cls(
             require_current_release=os.environ.get("COORDINATOR_REQUIRE_CURRENT_RELEASE", "0") == "1",
-            backend_urls=tuple(url.strip().rstrip("/") for url in urls.split(",") if url.strip())
-            if urls is not None else defaults.backend_urls,
-            max_track_bytes=_positive_env("COORDINATOR_MAX_TRACK_BYTES", defaults.max_track_bytes),
-            max_request_bytes=_positive_env("COORDINATOR_MAX_REQUEST_BYTES", defaults.max_request_bytes),
-            max_inflight_requests=_positive_env("COORDINATOR_MAX_INFLIGHT_REQUESTS", defaults.max_inflight_requests),
-            max_audio_seconds=_positive_env("COORDINATOR_MAX_AUDIO_SECONDS", int(defaults.max_audio_seconds)),
-            queue_seconds=_positive_env("COORDINATOR_QUEUE_SECONDS", int(defaults.queue_seconds)),
-            lease_seconds=_positive_env("COORDINATOR_LEASE_SECONDS", int(defaults.lease_seconds)),
-            worker_idle_seconds=_positive_env("COORDINATOR_WORKER_IDLE_SECONDS", int(defaults.worker_idle_seconds)),
-            backend_timeout_seconds=_positive_env("COORDINATOR_BACKEND_TIMEOUT_SECONDS", int(defaults.backend_timeout_seconds)),
-            request_timeout_seconds=_positive_env("COORDINATOR_REQUEST_SECONDS", int(defaults.request_timeout_seconds)),
+            backend_urls=_env_urls(urls) if urls is not None else defaults.backend_urls,
+            **{name: _positive_env(env, int(getattr(defaults, name))) for name, env in POSITIVE_ENV.items()},
             cache_dir=Path(os.environ.get("COORDINATOR_CACHE_DIR", defaults.cache_dir)),
-            cache_max_bytes=_positive_env("COORDINATOR_CACHE_MAX_BYTES", defaults.cache_max_bytes),
             e2e_model=E2EModel.model_validate_json(Path(model_file).read_text()) if model_file else None,
-            e2e_backend_urls=tuple(url.strip().rstrip("/") for url in os.environ.get("COORDINATOR_E2E_BACKEND_URLS", "").split(",") if url.strip()),
+            e2e_backend_urls=_env_urls(os.environ.get("COORDINATOR_E2E_BACKEND_URLS", "")),
             e2e_remote_key=Path(key_file).read_text().strip() if key_file else "",
         )
 
@@ -217,8 +231,11 @@ class WorkerBody(BaseModel):
     token: str
 
 
-class CompleteBody(WorkerBody):
+class LeaseBody(WorkerBody):
     leaseToken: str
+
+
+class CompleteBody(LeaseBody):
     result: dict[str, object] | None = None
     error: str | None = None
 
@@ -229,18 +246,42 @@ class CompleteBody(WorkerBody):
         return self
 
 
-
-class EnhancementCompleteBody(WorkerBody):
-    leaseToken: str
+class EnhancementCompleteBody(LeaseBody):
     result: EnhancementResult
 
 
-class ProgressBody(WorkerBody):
-    leaseToken: str
+class ProgressBody(LeaseBody):
     progress: EnhancementProgress | E2EProgress
 
+
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 def _timing_key(task_id: str, token: str) -> tuple[str, str]:
-    return task_id, hashlib.sha256(token.encode()).hexdigest()
+    return task_id, _token_digest(token)
+
+
+def _remaining(deadline: float) -> float:
+    return max(0.0, deadline - time.monotonic())
+
+
+async def until_disconnect(request: Request, work: Coroutine[object, object, T], detail: str) -> T:
+    """Await ``work`` unless the owner disconnects first (HTTP 499); always cancels both sides."""
+    async def disconnected() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    waiting, disconnect = asyncio.create_task(work), asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait((waiting, disconnect), return_when=asyncio.FIRST_COMPLETED)
+        if disconnect in done:
+            raise HTTPException(499, detail)
+        return await waiting
+    finally:
+        waiting.cancel()
+        disconnect.cancel()
+        await asyncio.gather(waiting, disconnect, return_exceptions=True)
 
 
 def _timing_input_digest(payload: DraftPayload, audio_digests: tuple[str, ...]) -> str:
@@ -386,13 +427,14 @@ class Job:
     request_id: str
     operation: Literal["draft", "transcribe", "enhance", "e2e-transcribe", "e2e-draft"]
     payload: DraftPayload | EnhancementPayload | E2EPayload
-    raw_payload: str
-    paths: dict[str, Path]
-    filenames: dict[str, str]
-    types: dict[str, str]
-    result: asyncio.Future[DraftResponse | TranscriptionResponse | EnhancementResult | None]
+    raw_payload: str = ""
+    paths: dict[str, Path] = field(default_factory=dict)
+    # Upload filenames/content types; tracks without an entry use the path name and audio/wav.
+    filenames: dict[str, str] = field(default_factory=dict)
+    types: dict[str, str] = field(default_factory=dict)
+    result: asyncio.Future[DraftResponse | TranscriptionResponse | EnhancementResult | None] = field(
+        default_factory=lambda: asyncio.get_running_loop().create_future())
     timing: TranscriptionResponse | None = None
-    options: DraftOptions | None = None
     leased: asyncio.Event = field(default_factory=asyncio.Event)
     job_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     worker_id: str | None = None
@@ -407,13 +449,28 @@ class Job:
     io_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     io_task: asyncio.Task | None = None
 
+    def filename(self, field_name: str) -> str:
+        return self.filenames.get(field_name, self.paths[field_name].name)
+
+    def upload_files(self, streams: ExitStack) -> dict[str, tuple[str, BinaryIO, str]]:
+        """Open every declared track for a multipart forward; ``streams`` owns the handles."""
+        return {
+            track.fieldName: (self.filename(track.fieldName),
+                              streams.enter_context(self.paths[track.fieldName].open("rb")),
+                              self.types.get(track.fieldName, "audio/wav"))
+            for track in self.payload.tracks
+        }
+
+    def draft_request(self) -> dict[str, object]:
+        options = self.payload.options
+        return {"timing": self.timing.model_dump(exclude={"accessToken"}),
+                **({"options": options.model_dump(exclude_none=True)} if options else {})}
+
     def lease_payload(self, lease_token: str) -> dict[str, object]:
         return {
             "jobId": self.job_id, "leaseToken": lease_token, "operation": self.operation,
             "payload": (
-                {"taskId": self.payload.taskId,
-                 "timing": self.timing.model_dump(exclude={"accessToken"}),
-                 **({"options": self.options.model_dump(exclude_none=True)} if self.options else {})}
+                {"taskId": self.payload.taskId, **self.draft_request()}
                 if self.operation == "draft" and self.timing is not None
                 else self.payload.model_dump(exclude_none=True)
             ),
@@ -505,22 +562,31 @@ class Coordinator:
         previous = scores.get(job.operation)
         scores[job.operation] = rate if previous is None else 0.75 * previous + 0.25 * rate
 
-    def record_worker_success(self, job: Job) -> None:
+    def succeed(self, job: Job, result: DraftResponse | TranscriptionResponse | EnhancementResult) -> None:
         worker = self.workers.get(job.worker_id or "")
         if worker is not None and job.lease_started is not None:
             self.record_throughput(worker.throughput, job, time.perf_counter() - job.lease_started)
+        self.release(job)
+        if not job.result.done():
+            job.result.set_result(result)
 
     def ordered_backends(self, operation: str, urls: tuple[str, ...]) -> list[str]:
         return sorted(urls, key=lambda base: self.backend_throughput.get(base, {}).get(operation, 0.0),
                       reverse=True)
 
     def official_deadline(self, owner_deadline: float) -> float:
-        remaining = max(0.0, owner_deadline - time.monotonic())
-        reserve = min(self.settings.queue_seconds + self.settings.lease_seconds, remaining / 2)
+        reserve = min(self.settings.queue_seconds + self.settings.lease_seconds, _remaining(owner_deadline) / 2)
         return owner_deadline - reserve
 
     def record_backend_success(self, job: Job, base: str, elapsed: float) -> None:
         self.record_throughput(self.backend_throughput.setdefault(base, {}), job, elapsed)
+
+    def admit(self, *, retry_after: bool = True) -> None:
+        """Take one in-flight request slot; the caller must decrement ``inflight`` when done."""
+        if self.inflight >= self.settings.max_inflight_requests:
+            raise HTTPException(429, "too many in-flight requests",
+                                headers={"Retry-After": "5"} if retry_after else None)
+        self.inflight += 1
 
     def enqueue(self, job: Job) -> None:
         self.prune()
@@ -539,13 +605,8 @@ class Coordinator:
         """Queue for volunteers and await the outcome (None on failure); asyncio.TimeoutError
         when no volunteer leases within queue_seconds or the lease/request deadline passes."""
         self.queue_for_swarm(job)
-        await asyncio.wait_for(job.leased.wait(), timeout=min(
-            self.settings.queue_seconds, max(0, deadline - time.monotonic()),
-        ))
-        remaining = min(
-            max(0, (job.lease_deadline or 0) - time.monotonic()),
-            max(0, deadline - time.monotonic()),
-        )
+        await asyncio.wait_for(job.leased.wait(), timeout=min(self.settings.queue_seconds, _remaining(deadline)))
+        remaining = min(_remaining(job.lease_deadline or 0), _remaining(deadline))
         return await asyncio.wait_for(asyncio.shield(job.result), timeout=remaining)
 
     def release(self, job: Job) -> None:
@@ -587,7 +648,7 @@ class Coordinator:
         job = self.by_request_id.get(request_id)
         owner_digest = job.owner_digest if job else self.completed.get(request_id, (0, None))[1]
         if owner_digest is not None and (
-            token is None or not secrets.compare_digest(owner_digest, hashlib.sha256(token.encode()).hexdigest())
+            token is None or not secrets.compare_digest(owner_digest, _token_digest(token))
         ):
             raise HTTPException(404, "request ID not found")
         if job is not None:
@@ -640,10 +701,15 @@ def _validated_result(job: Job, value: dict[str, object], require_current_releas
     return result
 
 
-async def _backend_request(coordinator: Coordinator, job: Job, deadline: float) -> Response:
-    if job.operation == "enhance":
-        raise HTTPException(503, "enhancement requires a matching WebGPU volunteer; Originals are unchanged")
-    last_failure: httpx.Response | None = None
+def _retryable(status_code: int) -> bool:
+    return status_code >= 500 or status_code in (408, 429)
+
+
+async def _backend_request(
+    coordinator: Coordinator, job: Job, deadline: float
+) -> DraftResponse | TranscriptionResponse | Response:
+    """Return the first valid trusted result, else the final upstream (or synthesized) failure."""
+    last_failure: Response = JSONResponse({"detail": "trusted inference backends are unavailable"}, status_code=503)
     backends = coordinator.ordered_backends(job.operation, coordinator.settings.backend_urls)
     for index, base in enumerate(backends):
         remaining = (deadline - time.monotonic()) / (len(backends) - index)
@@ -653,69 +719,38 @@ async def _backend_request(coordinator: Coordinator, job: Job, deadline: float) 
         job.backend_url = base
         started = time.perf_counter()
         try:
-            if job.operation == "draft":
-                if job.timing is None:
-                    raise RuntimeError("draft job is missing timing")
-                upstream = await asyncio.wait_for(
-                    coordinator.client.post(
-                        f"{base}/v1/draft",
-                        json={
-                            "timing": job.timing.model_dump(exclude={"accessToken"}),
-                            **({"options": job.options.model_dump(exclude_none=True)} if job.options else {}),
-                        },
-                        headers={**RELEASE_HEADERS, "X-Babel-Local-Engine": "1", "X-Babel-Request-Id": job.request_id},
-                        timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
-                    ),
-                    timeout=timeout,
-                )
-            else:
-                with ExitStack() as streams:
-                    files = {
-                        track.fieldName: (
-                            job.filenames[track.fieldName],
-                            streams.enter_context(job.paths[track.fieldName].open("rb")),
-                            job.types[track.fieldName],
-                        )
-                        for track in job.payload.tracks
-                    }
-                    upstream = await asyncio.wait_for(
-                        coordinator.client.post(
-                            f"{base}/v1/transcribe",
-                            data={"payload": job.raw_payload},
-                            files=files,
-                            headers={**RELEASE_HEADERS, "X-Babel-Local-Engine": "1", "X-Babel-Request-Id": job.request_id},
-                            timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
-                        ),
-                        timeout=timeout,
-                    )
+            with ExitStack() as streams:
+                body = ({"json": job.draft_request()} if job.operation == "draft" else
+                        {"data": {"payload": job.raw_payload}, "files": job.upload_files(streams)})
+                upstream = await asyncio.wait_for(coordinator.client.post(
+                    f"{base}/v1/{job.operation}", **body,
+                    headers={**BACKEND_HEADERS, "X-Babel-Request-Id": job.request_id},
+                    timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
+                ), timeout=timeout)
         except (httpx.TransportError, asyncio.TimeoutError):
             continue
-        if upstream.status_code >= 500 or upstream.status_code in (408, 429):
-            last_failure = upstream
+        if _retryable(upstream.status_code):
+            last_failure = Response(upstream.content, status_code=upstream.status_code,
+                                    media_type=upstream.headers.get("content-type"))
             continue
         if upstream.status_code == 200:
             try:
-                _validated_result(job, upstream.json(), coordinator.settings.require_current_release)
+                result = _validated_result(job, upstream.json(), coordinator.settings.require_current_release)
             except (ValueError, ValidationError, TypeError):
-                last_failure = httpx.Response(502, json={"detail": "trusted inference result is invalid"})
+                last_failure = JSONResponse({"detail": "trusted inference result is invalid"}, status_code=502)
                 continue
             coordinator.record_backend_success(job, base, time.perf_counter() - started)
-        headers = {}
-        if "retry-after" in upstream.headers:
-            headers["Retry-After"] = upstream.headers["retry-after"]
+            return result
+        headers = {"Retry-After": upstream.headers["retry-after"]} if "retry-after" in upstream.headers else {}
         return Response(upstream.content, status_code=upstream.status_code,
                         headers=headers, media_type=upstream.headers.get("content-type"))
-    if last_failure is not None:
-        return Response(last_failure.content, status_code=last_failure.status_code,
-                        media_type=last_failure.headers.get("content-type"))
-    raise HTTPException(503, "trusted inference backends are unavailable")
+    return last_failure
+
 
 async def _receive_official_enhancement(
     response: httpx.Response, job: Job, settings: CoordinatorSettings
 ) -> EnhancementResult:
     payload = job.payload
-    if not isinstance(payload, EnhancementPayload):
-        raise ValueError("official enhancement requires enhancement input")
     content_type = response.headers.get("content-type", "")
     if not re.match(r"^multipart/form-data(?:;|$)", content_type, re.IGNORECASE):
         raise ValueError("official enhancement did not return multipart audio")
@@ -788,8 +823,6 @@ async def _receive_official_enhancement(
 async def _official_enhancement_request(
     coordinator: Coordinator, job: Job, deadline: float
 ) -> EnhancementResult | None:
-    if not isinstance(job.payload, EnhancementPayload):
-        raise ValueError("official enhancement requires enhancement input")
     backends = coordinator.ordered_backends("enhance", coordinator.settings.backend_urls)
     for index, base in enumerate(backends):
         now = time.monotonic()
@@ -824,18 +857,11 @@ async def _official_enhancement_request(
         try:
             async with asyncio.timeout(remaining):
                 with ExitStack() as streams:
-                    files = {
-                        track.fieldName: (job.filenames[track.fieldName],
-                                          streams.enter_context(job.paths[track.fieldName].open("rb")), "audio/wav")
-                        for track in job.payload.tracks
-                    }
                     async with coordinator.client.stream(
-                        "POST", f"{base}/v1/enhance", files=files,
+                        "POST", f"{base}/v1/enhance", files=job.upload_files(streams),
                         data={"payload": job.payload.model_dump_json(exclude_none=True)},
-                        headers={**RELEASE_HEADERS, "X-Babel-Local-Engine": "1",
-                                 "X-Babel-Request-Id": job.request_id},
-                        timeout=httpx.Timeout(min(coordinator.settings.backend_timeout_seconds, remaining),
-                                              connect=min(5.0, remaining)),
+                        headers={**BACKEND_HEADERS, "X-Babel-Request-Id": job.request_id},
+                        timeout=httpx.Timeout(remaining, connect=min(5.0, remaining)),
                     ) as response:
                         if response.status_code >= 500 or response.status_code in (404, 408, 409, 426, 429):
                             continue
@@ -913,27 +939,17 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             # Private enhancement polling must not leak an unknown owner request to ASR backends.
             raise HTTPException(404, "request ID not found")
         job = state.by_request_id.get(request_id)
-        if job is not None and job.backend_url is not None:
+        candidates = [(job.backend_url, 5.0)] if job is not None and job.backend_url is not None else []
+        if status is None:
+            candidates += [(base, 2.0) for base in resolved.backend_urls]
+        for base, timeout in candidates:
             try:
-                upstream = await transport.get(
-                    f"{job.backend_url}/v1/queue/{quote(request_id, safe='')}", timeout=5.0,
-                    headers={**RELEASE_HEADERS, "X-Babel-Local-Engine": "1"},
-                )
+                upstream = await transport.get(f"{base}/v1/queue/{quote(request_id, safe='')}",
+                                               timeout=timeout, headers=BACKEND_HEADERS)
                 if upstream.is_success:
                     return upstream.json()
             except (httpx.TransportError, ValueError):
-                pass
-        if status is None:
-            for base in resolved.backend_urls:
-                try:
-                    upstream = await transport.get(
-                        f"{base}/v1/queue/{quote(request_id, safe='')}", timeout=2.0,
-                        headers={**RELEASE_HEADERS, "X-Babel-Local-Engine": "1"},
-                    )
-                    if upstream.is_success:
-                        return upstream.json()
-                except (httpx.TransportError, ValueError):
-                    continue
+                continue
         if status is None:
             raise HTTPException(404, "request ID not found")
         return status
@@ -990,46 +1006,54 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             raise HTTPException(404, "job lease expired")
         return job
 
-    class EnhancementAudioResponse(FileResponse):
+    @asynccontextmanager
+    async def lease_io(job: Job, lease_token: str):
+        """Serialize lease-checked audio transfer with owner cleanup, which cancels ``io_task``."""
+        async with job.io_lock:
+            authorized_job(job.job_id, lease_token)
+            job.io_task = asyncio.current_task()
+            try:
+                yield
+            finally:
+                job.io_task = None
+
+    class LockedAudioResponse(FileResponse):
+        def __init__(self, job: Job, lease_token: str, field_name: str) -> None:
+            super().__init__(job.paths[field_name], media_type="audio/wav", filename=job.filename(field_name),
+                             headers={"Cache-Control": "no-store"})
+            self.job, self.lease_token = job, lease_token
+
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
             # Cleanup must not remove an input while a worker download holds it open.
-            async with self.job.io_lock:
-                authorized_job(self.job.job_id, self.lease_token)
-                self.job.io_task = asyncio.current_task()
-                try:
-                    await super().__call__(scope, receive, send)
-                finally:
-                    self.job.io_task = None
+            async with lease_io(self.job, self.lease_token):
+                await super().__call__(scope, receive, send)
 
-    @service.get("/v1/jobs/{job_id}/audio/{field_name}")
-    async def job_audio(job_id: str, field_name: str, request: Request) -> FileResponse:
+    def lease_bearer(request: Request) -> str:
         authorization = request.headers.get("authorization", "")
         if not authorization.startswith("Bearer "):
             raise HTTPException(401, "lease bearer token is required")
-        job = authorized_job(job_id, authorization[7:])
-        path = job.paths.get(field_name)
-        if path is None:
+        return authorization[7:]
+
+    @service.get("/v1/jobs/{job_id}/audio/{field_name}")
+    async def job_audio(job_id: str, field_name: str, request: Request) -> FileResponse:
+        lease_token = lease_bearer(request)
+        job = authorized_job(job_id, lease_token)
+        if field_name not in job.paths:
             raise HTTPException(404, "audio field not found")
         if job.operation in ("enhance", "e2e-transcribe"):
-            response = EnhancementAudioResponse(
-                path, media_type="audio/wav", filename=job.filenames[field_name],
-                headers={"Cache-Control": "no-store"},
-            )
-            response.job = job
-            response.lease_token = authorization[7:]
-            return response
-        return FileResponse(path, media_type="audio/wav", filename=job.filenames[field_name])
+            return LockedAudioResponse(job, lease_token, field_name)
+        return FileResponse(job.paths[field_name], media_type="audio/wav", filename=job.filename(field_name))
 
-    def worker_job(job_id: str, body: WorkerBody, lease_token: str) -> Job:
+    def worker_job(job_id: str, body: LeaseBody) -> Job:
         state.authenticate(body.workerId, body.token)
-        job = authorized_job(job_id, lease_token)
+        job = authorized_job(job_id, body.leaseToken)
         if job.worker_id != body.workerId:
             raise HTTPException(403, "lease belongs to another worker")
         return job
 
     @service.post("/v1/jobs/{job_id}/progress")
     async def progress(job_id: str, body: ProgressBody) -> dict[str, bool]:
-        job = worker_job(job_id, body, body.leaseToken)
+        job = worker_job(job_id, body)
         if job.operation in E2E_OPERATIONS:
             if not isinstance(body.progress, E2EProgress):
                 raise HTTPException(422, "shared E2E progress has the wrong schema")
@@ -1056,24 +1080,18 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
     @service.post("/v1/jobs/{job_id}/complete")
     async def complete(job_id: str, request: Request) -> dict[str, bool]:
         if request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
-            authorization = request.headers.get("authorization", "")
-            if not authorization.startswith("Bearer "):
-                raise HTTPException(401, "lease bearer token is required")
-            job = authorized_job(job_id, authorization[7:])
+            lease_token = lease_bearer(request)
+            job = authorized_job(job_id, lease_token)
             if job.operation != "enhance":
                 raise HTTPException(422, "multipart completion is only for enhancement")
             check_content_length(request, resolved.max_request_bytes)
             # Serialize result writers with downloads and cancellation cleanup.
-            async with job.io_lock:
-                authorized_job(job_id, authorization[7:])
-                job.io_task = asyncio.current_task()
+            async with lease_io(job, lease_token):
                 try:
                     form = await read_enhancement_multipart(request)
                     try:
                         body, files = parse_enhancement_multipart(form, EnhancementCompleteBody)
-                        authenticated = worker_job(job_id, body, body.leaseToken)
-                        if authenticated is not job:
-                            raise HTTPException(404, "job lease not found")
+                        worker_job(job_id, body)
                         body.result.validate_request(job.payload)
                         for index, (track, metadata) in enumerate(zip(
                             job.payload.tracks, body.result.tracks, strict=True
@@ -1086,10 +1104,8 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                             )
                             job.output_paths[track.fieldName] = path
                         # The owner may have disconnected or the lease expired during upload.
-                        worker_job(job_id, body, body.leaseToken)
-                        state.record_worker_success(job)
-                        state.release(job)
-                        job.result.set_result(body.result)
+                        worker_job(job_id, body)
+                        state.succeed(job, body.result)
                     finally:
                         await form.close()
                 except HTTPException as exc:
@@ -1102,15 +1118,13 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                 except BaseException:
                     state.fail(job)
                     raise
-                finally:
-                    job.io_task = None
             return {"ok": True}
         check_content_length(request, WORKER_BODY_BYTES)
         try:
             body = CompleteBody.model_validate(await request.json())
         except (ValueError, ValidationError) as exc:
             raise HTTPException(422, "invalid worker completion") from exc
-        job = worker_job(job_id, body, body.leaseToken)
+        job = worker_job(job_id, body)
         if body.error is not None:
             state.fail(job)
             return {"ok": True}
@@ -1122,10 +1136,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         except (ValidationError, ValueError) as exc:
             state.fail(job)
             raise HTTPException(422, "worker result does not match the request") from exc
-        state.record_worker_success(job)
-        state.release(job)
-        if not job.result.done():
-            job.result.set_result(result)
+        state.succeed(job, result)
         return {"ok": True}
 
     async def run_enhancement(job: Job, deadline: float) -> EnhancementResult:
@@ -1141,11 +1152,6 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         if not isinstance(result, EnhancementResult):
             raise HTTPException(503, "The WebGPU volunteer could not enhance this pair. Originals are unchanged.")
         return result
-
-    async def owner_disconnect(request: Request) -> None:
-        while True:
-            if (await request.receive())["type"] == "http.disconnect":
-                return
 
     @service.post("/v1/enhance")
     async def enhance(request: Request) -> Response:
@@ -1163,9 +1169,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
             raise HTTPException(415, "enhancement requires multipart originals")
         check_content_length(request, resolved.max_request_bytes)
-        if state.inflight >= resolved.max_inflight_requests:
-            raise HTTPException(429, "too many in-flight requests", headers={"Retry-After": "5"})
-        state.inflight += 1
+        state.admit()
         temporary = None
         job = None
         cleaned = False
@@ -1208,27 +1212,11 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                         max_bytes=resolved.max_track_bytes, max_seconds=resolved.max_audio_seconds,
                     )
                     paths[track.fieldName] = path
-                job = Job(
-                    request_id, "enhance", payload, "", paths,
-                    {track.fieldName: f"original-{index}.wav" for index, track in enumerate(payload.tracks)},
-                    {track.fieldName: "audio/wav" for track in payload.tracks},
-                    asyncio.get_running_loop().create_future(),
-                    owner_digest=hashlib.sha256(token.encode()).hexdigest(),
-                )
+                job = Job(request_id, "enhance", payload, paths=paths, owner_digest=_token_digest(token))
             finally:
                 await form.close()
             state.enqueue(job)
-            waiting = asyncio.create_task(run_enhancement(job, deadline))
-            disconnected = asyncio.create_task(owner_disconnect(request))
-            try:
-                done, _ = await asyncio.wait((waiting, disconnected), return_when=asyncio.FIRST_COMPLETED)
-                if disconnected in done:
-                    raise HTTPException(499, "enhancement owner disconnected")
-                result = await waiting
-            finally:
-                waiting.cancel()
-                disconnected.cancel()
-                await asyncio.gather(waiting, disconnected, return_exceptions=True)
+            result = await until_disconnect(request, run_enhancement(job, deadline), "enhancement owner disconnected")
             return EnhancementResponse(payload, result, job.output_paths, cleanup)
 
         try:
@@ -1243,41 +1231,29 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
 
     async def run_job(job: Job, deadline: float) -> Response | DraftResponse | TranscriptionResponse:
         state.enqueue(job)
-        responded = False
+        completed = False
         try:
-            try:
-                response = await _backend_request(state, job, state.official_deadline(deadline))
-            except HTTPException as exc:
-                if exc.status_code != 503:
-                    raise
-                response = JSONResponse({"detail": exc.detail}, status_code=503)
-            if response.status_code == 200:
-                try:
-                    result = _validated_result(job, json.loads(response.body), resolved.require_current_release)
-                except (ValueError, ValidationError, TypeError):
-                    response = JSONResponse({"detail": "trusted inference result is invalid"}, status_code=502)
-                else:
-                    responded = True
-                    return result
-            elif response.status_code < 500 and response.status_code not in (408, 429):
-                responded = True
-                return response
-            if state.idle_capacity(job):
+            outcome = await _backend_request(state, job, state.official_deadline(deadline))
+            if isinstance(outcome, Response) and _retryable(outcome.status_code) and state.idle_capacity(job):
                 try:
                     result = await state.swarm_result(job, deadline)
                 except asyncio.TimeoutError:
                     result = None
                 if result is not None:
-                    responded = True
-                    return result
-            responded = True
-            return response
+                    outcome = result
+            completed = True
+            return outcome
         finally:
-            state.finish(job, completed=responded)
+            state.finish(job, completed=completed)
 
-    async def cached_timing(
-        task_id: str, token: str, *, deadline: float | None = None
-    ) -> TranscriptionResponse | None:
+    async def flight_result(flight: TimingFlight, token: str, deadline: float) -> TranscriptionResponse | None:
+        try:
+            result = await asyncio.wait_for(asyncio.shield(flight.result), timeout=_remaining(deadline))
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(503, "timing request timed out") from exc
+        return result.model_copy(update={"accessToken": token}) if result else None
+
+    async def cached_timing(task_id: str, token: str, deadline: float) -> TranscriptionResponse | None:
         cached = state.cache.get(task_id, token)
         if cached is not None:
             if resolved.require_current_release:
@@ -1287,22 +1263,13 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                     return None
             return cached
         flight = state.timing_flights.get(_timing_key(task_id, token))
-        if flight is None:
-            return None
-        remaining = (
-            resolved.request_timeout_seconds if deadline is None
-            else max(0, deadline - time.monotonic())
-        )
-        try:
-            result = await asyncio.wait_for(asyncio.shield(flight.result), timeout=remaining)
-            return result.model_copy(update={"accessToken": token}) if result else None
-        except asyncio.TimeoutError as exc:
-            raise HTTPException(503, "timing request timed out") from exc
+        return None if flight is None else await flight_result(flight, token, deadline)
 
     @service.post("/v1/timing/lookup", response_model=TranscriptionResponse)
     async def lookup(request: Request, body: TaskBody) -> TranscriptionResponse:
         token = _access_token(request, required=False)
-        timing = await cached_timing(body.taskId, token) if token else None
+        deadline = time.monotonic() + resolved.request_timeout_seconds
+        timing = await cached_timing(body.taskId, token, deadline) if token else None
         if timing is None:
             raise HTTPException(404, "timing not found")
         return timing
@@ -1313,12 +1280,10 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         if token is None:
             raise HTTPException(404, "timing not found")
         request_id = parse_request_id(request)
-        if state.inflight >= resolved.max_inflight_requests:
-            raise HTTPException(429, "too many in-flight requests", headers={"Retry-After": "5"})
-        state.inflight += 1
+        state.admit()
         deadline = time.monotonic() + resolved.request_timeout_seconds
         try:
-            timing = await cached_timing(body.taskId, token, deadline=deadline)
+            timing = await cached_timing(body.taskId, token, deadline)
             if timing is None:
                 raise HTTPException(404, "timing not found")
             if time.monotonic() >= deadline:
@@ -1334,10 +1299,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                 )
             except ValidationError as exc:
                 raise HTTPException(422, exc.errors(include_context=False, include_input=False)) from exc
-            job = Job(request_id, "draft", payload, "", {}, {}, {},
-                      asyncio.get_running_loop().create_future(),
-                      timing=timing, options=body.options)
-            return await run_job(job, deadline)
+            return await run_job(Job(request_id, "draft", payload, timing=timing), deadline)
         finally:
             state.inflight -= 1
 
@@ -1348,20 +1310,11 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         token = _access_token(request)
         request_id = parse_request_id(request)
         check_content_length(request, resolved.max_request_bytes)
-        if state.inflight >= resolved.max_inflight_requests:
-            raise HTTPException(429, "too many in-flight requests", headers={"Retry-After": "5"})
-        state.inflight += 1
+        state.admit()
         deadline = time.monotonic() + resolved.request_timeout_seconds
         uploads: list[UploadFile] = []
         try:
-            try:
-                form = await request.form()
-            except BodyTooLarge:
-                raise
-            except HTTPException:
-                raise
-            except Exception as exc:
-                raise HTTPException(400, "invalid multipart request") from exc
+            form = await read_form(request)
             uploads = [value for _, value in form.multi_items() if isinstance(value, UploadFile)]
             payload, raw_payload, files = parse_draft_form(form)
             with tempfile.TemporaryDirectory(prefix="babel-coordinator-") as temporary:
@@ -1391,34 +1344,22 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                 if flight is not None:
                     if flight.input_digest != identity:
                         raise HTTPException(409, "task ID already belongs to different transcription input")
-                    try:
-                        result = await asyncio.wait_for(
-                            asyncio.shield(flight.result), timeout=max(0, deadline - time.monotonic())
-                        )
-                    except asyncio.TimeoutError as exc:
-                        raise HTTPException(503, "timing request timed out") from exc
+                    result = await flight_result(flight, token, deadline)
                     if result is None:
                         raise HTTPException(503, "timing request failed")
-                    return result.model_copy(update={"accessToken": token})
-                flight = TimingFlight(
-                    identity,
-                    asyncio.get_running_loop().create_future(),
-                )
+                    return result
+                flight = TimingFlight(identity, asyncio.get_running_loop().create_future())
                 state.timing_flights[key] = flight
                 try:
-                    job = Job(request_id, "transcribe", payload, raw_payload,
-                              paths, filenames, types, asyncio.get_running_loop().create_future())
-                    response = await run_job(job, deadline)
+                    response = await run_job(Job(request_id, "transcribe", payload, raw_payload,
+                                                 paths, filenames, types), deadline)
                     if isinstance(response, Response):
                         return response
-                    if not isinstance(response, TranscriptionResponse):
-                        raise HTTPException(502, "transcription result has the wrong type")
                     try:
                         state.cache.put(response, token, identity)
                     except ValueError as exc:
                         raise HTTPException(503, "timing result exceeds cache capacity") from exc
-                    if not flight.result.done():
-                        flight.result.set_result(response)
+                    flight.result.set_result(response)
                     return response.model_copy(update={"accessToken": token})
                 finally:
                     if not flight.result.done():
