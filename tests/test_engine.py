@@ -283,6 +283,44 @@ def test_s2_range_is_the_model_input_and_one_babel_row() -> None:
     ]
 
 
+def test_word_ending_on_final_gigaam_frame_is_kept_despite_float_error() -> None:
+    # GigaAM: end = (last_frame + 1) * (samples / 16000 / frames); 35 frames of 1.4s
+    # yields 1.4000000000000001, a hair past the 22,400-sample segment end.
+    final_frame_end = 22_400 / 16_000 / 35 * 35
+    assert final_frame_end > 1.4
+
+    class FinalFrameASR(FakeASR):
+        def transcribe(self, path: Path) -> list[GigaWord]:
+            return [
+                GigaWord(start=0.2, end=0.6, surface="первое"),
+                GigaWord(start=1.0, end=final_frame_end, surface="последнее"),
+            ]
+
+    engine = DraftEngine(
+        Settings(preprocessing="raw"),
+        asr_factory=FinalFrameASR,
+        formatter_factory=FakeFormatter,
+    )
+
+    def final_frame_window(track: AudioTrack, pcm: bytes, config):
+        segment = Segment(f"{track.lane}-window", track.lane, 0, 22_400, track.sample_rate)
+        return [segment], {"coarse_segments": 1.0, "active_fraction": 0.35}
+
+    with tempfile.TemporaryDirectory() as temporary, patch(
+        "l0_draft_engine.engine.prepare_track", side_effect=fake_prepare
+    ), patch(
+        "l0_draft_engine.engine.segment_track", side_effect=final_frame_window
+    ):
+        transcription = engine.transcribe(draft_payload(), audio_paths(Path(temporary)))
+        response = engine.draft(transcription)
+
+    assert [
+        [(token.text, token.endSeconds) for token in track.tokens]
+        for track in transcription.tracks
+    ] == [[("первое", 0.6), ("последнее", 1.4)]] * 2
+    assert [row.text for row in response.rows] == ["первое последнее."] * 2
+
+
 def test_raw_asr_mode_still_segments_from_afftdn_pcm() -> None:
     observed_segmentation_pcm: list[bytes] = []
 
