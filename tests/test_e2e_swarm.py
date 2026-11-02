@@ -7,17 +7,30 @@ import httpx
 import pytest
 
 from l0_draft_engine.coordinator import CoordinatorSettings, create_app
-from l0_draft_engine.e2e_swarm import E2EModel
+from l0_draft_engine.e2e_swarm import E2EModel, E2ETrackSpec, LegacyE2EModel, LlmTextDecoder, input_identity
 from l0_draft_engine.inference_release import RELEASE_ID, RELEASE_HEADERS
 
-MODEL = E2EModel(protocol="babel-shared-e2e-webgpu-v1", release="replacement-test",
+LLM = LlmTextDecoder(textDecoderSha256="7" * 64, graphSha256="8" * 64, externalDataSha256="9" * 64,
+                     textAssetsSha256="a" * 64, vocabSha256="b" * 64)
+MODEL = E2EModel(protocol="babel-e2e-swarm-model-v2", release="replacement-test",
     checkpointSha256="1" * 64, graphSha256="2" * 64, sidecarSha256="3" * 64,
-    frontendSha256="4" * 64, segmentationSha256="5" * 64, decoderSha256="6" * 64)
+    frontendSha256="4" * 64, segmentationSha256="5" * 64, llm=LLM)
 OWNER = "o" * 43
 HEADERS = {"X-Babel-E2E-Release": MODEL.release, "Authorization": f"Bearer {OWNER}"}
 REGISTRATION = {"modelBundleSchema": "babel-browser-model-bundle-v3", "protocolVersion": 3,
                 "modelRelease": RELEASE_ID, "operations": ["e2e-transcribe", "e2e-draft"],
                 "e2eModel": MODEL.model_dump(), "maxLeaseBytes": 16 * 1024 * 1024}
+TIMING_REGISTRATION = {**REGISTRATION, "operations": ["e2e-transcribe"], "e2eModel": MODEL.timing().model_dump()}
+ENHANCEMENT_MODEL = {"id": "zipenhancer-webgpu-2026-10-09-r1", "sha256": "e" * 64,
+                     "sourceGraphSha256": "2f18c8f7ff10a2702d6243ce1230db9e73e6804dd6cd7b20d8e191ee06924016"}
+# The v4g release of Gold < 0.4.2 donors, configured as the legacy timing-only release.
+LEGACY = LegacyE2EModel(protocol="babel-shared-e2e-webgpu-v1", release="local-e2e-tag-v4g-2026-10-27-r1",
+    checkpointSha256="c" * 64, graphSha256="d" * 64, sidecarSha256="e" * 64,
+    frontendSha256="f" * 64, segmentationSha256="0" * 64, decoderSha256="6" * 64)
+LEGACY_REGISTRATION = {**REGISTRATION, "e2eModel": LEGACY.model_dump()}  # both operations, as Gold 0.3.x sends
+LEGACY_HEADERS = {**HEADERS, "X-Babel-E2E-Release": LEGACY.release}
+# A CTC-text donor descriptor of a release this coordinator does not serve.
+RETIRED_MODEL = {**LEGACY.model_dump(), "release": "local-e2e-tag-v4f-2026-10-27-r2"}
 
 
 @pytest.fixture
@@ -37,11 +50,48 @@ def timing(task="task"):
         "segments": [{"id": "row", "startSeconds": 0, "endSeconds": .1, "startSample": 0,
                       "endSample": 1600, "sampleRate": 16000}],
         "e2e": {"releaseId": MODEL.release, "graphSha256": MODEL.graphSha256,
-                "decodeConfigSha256": MODEL.decoderSha256, "pipeline": "shared-encoder-learned-rows-v1",
+                "decodeConfigSha256": "ctc-constrained-best-path-v1", "pipeline": "shared-encoder-learned-rows-v1",
                 "segments": [{"chunks": []}]}}], "summary": {"taskId": task}, "models": {
         "release": MODEL.release, "execution": {"provider": "webgpu", "observedNeuralCpuFallback": False,
-            "model": MODEL.model_dump(exclude={"protocol", "release", "decoderSha256"})},
+            "model": MODEL.identity()},
         "e2e": {"audio": "original", "llm": False}}}
+
+
+def legacy_timing(task="task"):
+    value = timing(task)
+    value["tracks"][0]["e2e"].update(releaseId=LEGACY.release, graphSha256=LEGACY.graphSha256,
+                                     decodeConfigSha256=LEGACY.decoderSha256)
+    value["models"]["release"] = LEGACY.release
+    value["models"]["execution"]["model"] = LEGACY.identity()
+    return value
+
+
+# One LLM learned row with Babel markup, as Gold's draft-text pass records it: verbatim text plus timed word surfaces.
+LLM_ROW = "Да, <EN>okay</EN> {{пауза}} хорошо."
+LLM_WORDS = [("Да,", 0, .03), ("okay", .03, .06), ("хорошо.", .06, .1)]
+CTC_ROW = "Да окей хорошо."  # CTC words of the same audio
+
+
+def draft_text(task="task", runs=1):
+    """LLM row text of the timed rows, as Gold's draft-text pass reports it."""
+    value = timing(task)
+    track = value["tracks"][0]
+    track["tokens"] = [{"id": f"{task}:speaker:{index}", "text": word, "startSeconds": start, "endSeconds": end}
+                       for index, (word, start, end) in enumerate(LLM_WORDS)]
+    track["e2e"] = {**track["e2e"], "pipeline": "shared-encoder-learned-rows-llm-v1",
+                    "decodeConfigSha256": LLM.textDecoderSha256,
+                    "segments": [{"chunks": [{"text": LLM_ROW, "units": [{"text": word} for word, _, _ in LLM_WORDS]}]}]}
+    value["models"] = {"release": MODEL.release,
+        "execution": {"provider": "webgpu", "observedNeuralCpuFallback": False, "model": MODEL.identity(),
+                      "textDecoder": {"provider": "webgpu", "declarationSha256": LLM.textDecoderSha256, "runs": runs}},
+        "e2e": {"audio": "original", "llm": True, "textDecoder": {"sha256": LLM.textDecoderSha256}}}
+    return value
+
+
+def draft_result(text=None, row_text=LLM_ROW, end=.1):
+    text = text or draft_text()
+    return {"rows": [{"id": "row", "lane": "speaker", "startSeconds": 0, "endSeconds": end, "text": row_text}],
+            "summary": {"taskId": "task"}, "models": text["models"], "draftText": text}
 
 
 @asynccontextmanager
@@ -54,9 +104,9 @@ async def environment(tmp_path, handler=None, queue_seconds=60, **changes):
         # makes the coordinator cancel that task. Queue and lease budgets therefore sit far beyond a loaded
         # host (a 2s lease was reached); only tests about a never-leased queue shorten queue_seconds.
         app = create_app(CoordinatorSettings(backend_urls=("http://legacy",), e2e_backend_urls=("http://official",),
-            e2e_model=MODEL, cache_dir=tmp_path, require_current_release=True,
+            cache_dir=tmp_path, require_current_release=True,
             max_track_bytes=4096, max_request_bytes=12000, queue_seconds=queue_seconds,
-            **{"lease_seconds": 60, "request_timeout_seconds": 180, **changes}), client=upstream)
+            **{"e2e_model": MODEL, "lease_seconds": 60, "request_timeout_seconds": 180, **changes}), client=upstream)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
             yield app, client
 
@@ -67,9 +117,21 @@ async def register(client, body=None):
     return response.json()
 
 
-async def upload(client, task="task", token=OWNER):
-    return await client.post("/v1/e2e/transcribe", headers={**HEADERS, "Authorization": f"Bearer {token}"},
+async def upload(client, task="task", token=OWNER, release=MODEL.release):
+    return await client.post("/v1/e2e/transcribe",
+        headers={**HEADERS, "Authorization": f"Bearer {token}", "X-Babel-E2E-Release": release},
         data={"payload": json.dumps({"taskId": task, "tracks": [{"lane": "speaker", "fieldName": "audio:1"}]})},
+        files={"audio:1": ("source.wav", wav(), "audio/wav")})
+
+
+def draft(client, **body):
+    return client.post("/v1/e2e/draft", headers=HEADERS, json={"taskId": "task", "text": "llm", **body})
+
+
+def draft_with_audio(client):
+    return client.post("/v1/e2e/draft", headers=HEADERS,
+        data={"payload": json.dumps({"taskId": "task", "text": "llm",
+                                     "tracks": [{"lane": "speaker", "fieldName": "audio:1"}]})},
         files={"audio:1": ("source.wav", wav(), "audio/wav")})
 
 
@@ -83,20 +145,322 @@ async def next_lease(client, credentials):
     raise AssertionError("replacement was never leased")
 
 
+async def complete(client, worker, lease, result):
+    return await client.post(f"/v1/jobs/{lease['jobId']}/complete", headers=RELEASE_HEADERS,
+                             json={**worker, "leaseToken": lease["leaseToken"], "result": result})
+
+
+async def timed(client, worker):
+    """Time the task on ``worker`` (the owner's timing must exist before drafting)."""
+    pending = asyncio.create_task(upload(client))
+    lease = await next_lease(client, worker)
+    assert lease["operation"] == "e2e-transcribe"
+    assert (await complete(client, worker, lease, timing())).status_code == 200
+    assert (await pending).status_code == 200
+
+
+@asynccontextmanager
+async def pending(request):
+    task = asyncio.create_task(request)
+    try:
+        yield task
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.anyio
-async def test_advertisement_requires_supported_model_and_both_operations(tmp_path):
+async def test_registration_binds_drafting_to_the_proved_llm_decoder(tmp_path):
     async with environment(tmp_path) as (_, client):
-        for mutation in ({"operations": ["e2e-transcribe"]}, {"e2eModel": None}):
+        for mutation in (
+            {"operations": ["e2e-transcribe"]},  # LLM proved but drafting withheld
+            {"operations": ["e2e-transcribe", "e2e-draft"], "e2eModel": MODEL.timing().model_dump()},  # drafting without LLM
+            {"e2eModel": None},
+        ):
             response = await client.post("/v1/workers/register", json={**REGISTRATION, **mutation}, headers=RELEASE_HEADERS)
-            assert response.status_code == 422
-        different = {**REGISTRATION, "e2eModel": {**MODEL.model_dump(), "graphSha256": "9" * 64}}
-        response = await client.post("/v1/workers/register", json=different, headers=RELEASE_HEADERS)
-        assert response.status_code == 426
+            assert response.status_code == 422, mutation
+        for different in ({**MODEL.model_dump(), "graphSha256": "9" * 64},
+                          {**MODEL.model_dump(), "llm": {**LLM.model_dump(), "graphSha256": "0" * 64}}):
+            response = await client.post("/v1/workers/register", json={**REGISTRATION, "e2eModel": different},
+                                         headers=RELEASE_HEADERS)
+            assert response.status_code == 426
         assert (await client.get("/v1/e2e/capabilities")).status_code == 503
         await register(client)
         response = await client.get("/v1/e2e/capabilities")
         assert response.status_code == 200
-        assert response.json()["release"] == MODEL.release
+        report = response.json()
+        assert (report["release"], report["llm"]) == (MODEL.release, False)
+        assert report["operations"] == {"e2e-transcribe": {"ready": True, "llm": False},
+                                        "e2e-draft": {"ready": True, "llm": True, "textDecoder": LLM.model_dump()}}
+
+
+def test_v4g_timing_identity_matches_the_previous_deployment_so_its_cached_timings_stay_valid():
+    # The production v4g descriptor and the identity the l0-swarm-20261030-r4 coordinator computes for these inputs.
+    v4g = LegacyE2EModel(protocol="babel-shared-e2e-webgpu-v1", release="local-e2e-tag-v4g-2026-10-27-r1",
+        checkpointSha256="a994736d72867e40f3cafb7e1be9fa5d355cd45cd1a32d13d0d9fc5c8e119818",
+        graphSha256="cbb3aaf88b3ec276dcfbced08c77f3491c145ed71f69a909c231638b48a8510d",
+        sidecarSha256="9f3acf22bc4bef79796fc9d51e89b314912cb6f57e9a3e210c57d7eeba357e5e",
+        frontendSha256="f8d0edd686005ff0b14f890422e659d00e9930bca4c8b90d633a07f8ccfb4d48",
+        segmentationSha256="a590d8a4f52dcefd1141ce2c4902aedcb7c4807f29deb390cd6bd0a2b43f8f5c",
+        decoderSha256="64ce6685f27432ba9873161afd2e8aadeee33e640a73f839c36cbc84d2577c9c")
+    tracks = [E2ETrackSpec(lane="Спикер 1", fieldName="audio:1", sourceSha256="a" * 64, bytes=1234),
+              E2ETrackSpec(lane="speaker-2", fieldName="audio:2", sourceSha256="b" * 64, bytes=4321)]
+    assert input_identity("task-Ж", tracks, v4g) == "cdcf4c59f6ced436bda97acccf6371cc521c4644cfc99c307f6ff9cb7aa65d06"
+
+
+@pytest.mark.anyio
+async def test_timing_cached_under_an_older_release_is_retimed_with_the_current_model(tmp_path):
+    old = MODEL.model_copy(update={"release": "replacement-last-week"})
+    old_timing = timing()
+    old_timing["models"]["release"] = old_timing["tracks"][0]["e2e"]["releaseId"] = old.release
+    async with environment(tmp_path, e2e_model=old) as (_, client):
+        worker = await register(client, {**REGISTRATION, "e2eModel": old.model_dump()})
+        async with pending(upload(client, release=old.release)) as request:
+            lease = await next_lease(client, worker)
+            assert (await complete(client, worker, lease, old_timing)).status_code == 200
+            assert (await request).status_code == 200
+    async with environment(tmp_path) as (_, client):
+        worker = await register(client)
+        async with pending(upload(client)) as request:
+            lease = await next_lease(client, worker)
+            assert lease["payload"]["e2eModel"]["release"] == MODEL.release
+            assert (await complete(client, worker, lease, timing())).status_code == 200
+            assert (await request).json()["models"]["release"] == MODEL.release
+
+
+@pytest.mark.anyio
+async def test_timing_only_worker_times_but_drafting_gets_typed_no_capacity(tmp_path):
+    async with environment(tmp_path) as (app, client):
+        worker = await register(client, TIMING_REGISTRATION)
+        report = (await client.get("/v1/e2e/capabilities")).json()
+        assert report["operations"]["e2e-transcribe"]["ready"] is True
+        assert report["operations"]["e2e-draft"]["ready"] is False
+        await timed(client, worker)
+        for request in (draft(client), draft_with_audio(client)):
+            response = await request
+            assert response.status_code == 503
+            assert response.json()["code"] == "no-llm-drafting-capacity"
+        assert not app.state.coordinator.jobs
+        assert (await client.post("/v1/workers/lease", json=worker, headers=RELEASE_HEADERS)).status_code == 204
+
+
+@pytest.mark.anyio
+async def test_v4g_donor_times_for_v4g_clients_only_and_never_drafts(tmp_path):
+    async with environment(tmp_path, e2e_legacy_model=LEGACY) as (app, client):
+        donor = await register(client, LEGACY_REGISTRATION)
+        assert app.state.coordinator.workers[donor["workerId"]].operations == ("e2e-transcribe",)
+        # Unpinned discovery (Gold < 0.4.2) describes the v4g timing those clients parse; every release is listed.
+        report = (await client.get("/v1/e2e/capabilities")).json()
+        assert (report["release"], report["llm"], report["resources"]) == (
+            LEGACY.release, False, {"e2e/decoder.json": LEGACY.decoderSha256})
+        assert report["releases"] == {
+            LEGACY.release: {"e2e-transcribe": {"ready": True, "llm": False}, "e2e-draft": {"ready": False, "llm": True}},
+            MODEL.release: MODEL.operations(timing=False, drafting=False)}
+        assert (await client.get("/v1/e2e/capabilities", headers={"X-Babel-E2E-Release": MODEL.release})).status_code == 503
+        async with pending(upload(client, release=LEGACY.release)) as request:
+            lease = await next_lease(client, donor)
+            assert lease["payload"]["e2eModel"] == LEGACY.model_dump()
+            assert (await complete(client, donor, lease, legacy_timing())).status_code == 200
+            assert (await request).json()["models"]["release"] == LEGACY.release
+        assert (await client.post("/v1/e2e/timing/lookup", headers=LEGACY_HEADERS, json={"taskId": "task"})).status_code == 200
+        for body in ({"taskId": "task"}, {"taskId": "task", "text": "llm"}):
+            response = await client.post("/v1/e2e/draft", headers=LEGACY_HEADERS, json=body)
+            assert response.status_code == 426
+            assert response.json()["code"] == "llm-drafting-required"
+        assert not app.state.coordinator.jobs
+        assert (await client.post("/v1/workers/lease", json=donor, headers=RELEASE_HEADERS)).status_code == 204
+
+
+@pytest.mark.anyio
+async def test_v4g_and_current_release_work_never_cross(tmp_path):
+    async with environment(tmp_path, e2e_legacy_model=LEGACY) as (_, client):
+        v4g = await register(client, LEGACY_REGISTRATION)
+        current = await register(client)
+        pinned = (await client.get("/v1/e2e/capabilities", headers={"X-Babel-E2E-Release": MODEL.release})).json()
+        assert (pinned["release"], pinned["operations"]["e2e-draft"]["ready"]) == (MODEL.release, True)
+        assert pinned["releases"][LEGACY.release]["e2e-transcribe"]["ready"] is True
+        assert pinned["releases"][LEGACY.release]["e2e-draft"]["ready"] is False
+        async with pending(upload(client)) as request:
+            assert (await client.post("/v1/workers/lease", json=v4g, headers=RELEASE_HEADERS)).status_code == 204
+            lease = await next_lease(client, current)
+            assert (await complete(client, current, lease, timing())).status_code == 200
+            assert (await request).status_code == 200
+        async with pending(upload(client, task="other", release=LEGACY.release)) as request:
+            assert (await client.post("/v1/workers/lease", json=current, headers=RELEASE_HEADERS)).status_code == 204
+            lease = await next_lease(client, v4g)
+            # A v4g result can never pass as current-release timing, nor current timing as v4g.
+            assert (await complete(client, v4g, lease, timing("other"))).status_code == 422
+            assert (await request).status_code == 503
+
+
+@pytest.mark.anyio
+async def test_unserved_ctc_donor_keeps_enhancement_but_never_times_or_drafts(tmp_path):
+    async with environment(tmp_path, queue_seconds=.2, e2e_legacy_model=LEGACY) as (app, client):
+        retired_only = {**REGISTRATION, "e2eModel": RETIRED_MODEL}
+        response = await client.post("/v1/workers/register", json=retired_only, headers=RELEASE_HEADERS)
+        assert response.status_code == 426
+        donor = await register(client, {**retired_only, "operations": ["enhance", "e2e-transcribe", "e2e-draft"],
+                                        "enhancementModel": ENHANCEMENT_MODEL})
+        assert app.state.coordinator.workers[donor["workerId"]].operations == ("enhance",)
+        assert (await client.get("/v1/e2e/capabilities")).status_code == 503
+        async with pending(upload(client)) as request:
+            await asyncio.sleep(.05)
+            assert (await client.post("/v1/workers/lease", json=donor, headers=RELEASE_HEADERS)).status_code == 204
+            assert (await request).status_code == 503
+
+
+@pytest.mark.anyio
+async def test_draft_request_without_llm_opt_in_is_refused_with_a_typed_error(tmp_path):
+    async with environment(tmp_path) as (app, client):
+        worker = await register(client)
+        await timed(client, worker)
+        response = await client.post("/v1/e2e/draft", headers=HEADERS, json={"taskId": "task"})
+        assert response.status_code == 426
+        assert response.json()["code"] == "llm-drafting-required"
+        assert not app.state.coordinator.jobs
+
+
+@pytest.mark.anyio
+async def test_llm_draft_leases_original_audio_then_renders_later_drafts_from_cached_llm_text(tmp_path):
+    async with environment(tmp_path) as (_, client):
+        timer = await register(client, TIMING_REGISTRATION)
+        await timed(client, timer)
+        llm = await register(client)
+        response = await draft(client)
+        assert response.status_code == 428
+        assert response.json()["code"] == "original-audio-required"
+        async with pending(draft_with_audio(client)) as request:
+            assert (await client.post("/v1/workers/lease", json=timer, headers=RELEASE_HEADERS)).status_code == 204
+            lease = await next_lease(client, llm)
+            assert lease["operation"] == "e2e-draft"
+            assert "draftText" not in lease["payload"]
+            assert "accessToken" not in lease["payload"]["timing"]
+            assert OWNER not in json.dumps(lease)
+            audio = await client.get(lease["audio"][0]["url"],
+                                     headers={**RELEASE_HEADERS, "Authorization": "Bearer " + lease["leaseToken"]})
+            assert audio.content == wav()
+            assert (await complete(client, llm, lease, draft_result())).status_code == 200
+            response = await request
+            assert response.status_code == 200, response.text
+            assert response.json()["rows"][0]["text"] == LLM_ROW
+            assert response.json()["models"]["e2e"]["llm"] is True
+            assert "draftText" not in response.json()
+        row = {"rowId": "row", "speakerKey": "speaker", "startSeconds": 0, "endSeconds": .1, "text": "", "index": 0}
+        async with pending(draft(client, options={"preserveRows": [row]})) as request:
+            lease = await next_lease(client, llm)
+            assert lease["audio"] == []
+            assert lease["payload"]["draftText"]["tracks"][0]["e2e"]["pipeline"] == "shared-encoder-learned-rows-llm-v1"
+            changed = draft_text()
+            changed["tracks"][0]["tokens"][0]["text"] = "нет"
+            assert (await complete(client, llm, lease, draft_result(changed))).status_code == 422
+            assert (await request).status_code == 503
+        async with pending(draft(client)) as request:
+            lease = await next_lease(client, llm)
+            assert (await complete(client, llm, lease, draft_result())).status_code == 200
+            assert (await request).status_code == 200
+
+
+def without_llm_evidence(text):
+    text["models"]["e2e"]["llm"] = False
+
+
+def other_decoder(text):
+    text["models"]["execution"]["textDecoder"]["declarationSha256"] = "0" * 64
+
+
+def ctc_rows(text):
+    text["tracks"][0]["e2e"]["pipeline"] = "shared-encoder-learned-rows-v1"
+
+
+def other_audio(text):
+    text["tracks"][0]["pcmSha256"] = "b" * 64
+
+
+def decoder_never_ran(text):
+    text["models"]["execution"]["textDecoder"]["runs"] = 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tamper", [without_llm_evidence, other_decoder, ctc_rows, other_audio, decoder_never_ran])
+async def test_drafts_without_llm_text_of_the_timed_audio_are_rejected(tmp_path, tamper):
+    async with environment(tmp_path) as (_, client):
+        worker = await register(client)
+        await timed(client, worker)
+        async with pending(draft_with_audio(client)) as request:
+            lease = await next_lease(client, worker)
+            text = draft_text()
+            tamper(text)
+            assert (await complete(client, worker, lease, draft_result(text))).status_code == 422
+            assert (await request).status_code == 503
+        assert (await draft(client)).json()["code"] == "original-audio-required"
+
+
+@pytest.mark.anyio
+async def test_draft_rows_must_be_the_llm_learned_rows(tmp_path):
+    async with environment(tmp_path) as (_, client):
+        worker = await register(client)
+        await timed(client, worker)
+        async with pending(draft_with_audio(client)) as request:
+            lease = await next_lease(client, worker)
+            result = draft_result()
+            result["rows"][0]["id"] = "ctc-row"
+            assert (await complete(client, worker, lease, result)).status_code == 422
+            assert (await request).status_code == 503
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["full", "render-only", "preserved"])
+async def test_llm_evidence_with_ctc_row_text_is_rejected(tmp_path, kind):
+    # Valid LLM evidence and unchanged LLM row text, but the rows carry CTC words.
+    interval = {"rowId": "row", "speakerKey": "speaker", "startSeconds": 0, "endSeconds": .05, "text": "", "index": 0}
+    async with environment(tmp_path) as (_, client):
+        worker = await register(client)
+        await timed(client, worker)
+        if kind != "full":
+            async with pending(draft_with_audio(client)) as request:
+                lease = await next_lease(client, worker)
+                assert (await complete(client, worker, lease, draft_result())).status_code == 200
+                assert (await request).status_code == 200
+        call = (draft_with_audio(client) if kind == "full" else
+                draft(client, **({"options": {"preserveRows": [interval]}} if kind == "preserved" else {})))
+        async with pending(call) as request:
+            lease = await next_lease(client, worker)
+            assert ("draftText" in lease["payload"]) is (kind != "full")
+            result = draft_result(row_text=CTC_ROW, end=.05 if kind == "preserved" else .1)
+            assert (await complete(client, worker, lease, result)).status_code == 422
+            assert (await request).status_code == 503
+
+
+@pytest.mark.anyio
+async def test_preserved_interval_renders_its_llm_words_with_balanced_markup(tmp_path):
+    interval = {"rowId": "row", "speakerKey": "speaker", "startSeconds": 0, "endSeconds": .05, "text": "", "index": 0}
+    async with environment(tmp_path) as (_, client):
+        worker = await register(client)
+        await timed(client, worker)
+        async with pending(draft_with_audio(client)) as request:
+            lease = await next_lease(client, worker)
+            assert (await complete(client, worker, lease, draft_result())).status_code == 200
+            assert (await request).status_code == 200
+        # Midpoints 0.015 and 0.045 fall in [0, 0.05): Gold renders those two words verbatim with their angle pair.
+        async with pending(draft(client, options={"preserveRows": [interval]})) as request:
+            lease = await next_lease(client, worker)
+            result = draft_result(row_text="Да, <EN>okay</EN>", end=.05)
+            assert (await complete(client, worker, lease, result)).status_code == 200
+            assert (await request).json()["rows"][0]["text"] == "Да, <EN>okay</EN>"
+
+
+@pytest.mark.anyio
+async def test_official_timing_backend_keeps_provenance_while_operations_report_swarm_drafting(tmp_path):
+    def official(request):
+        assert request.url.path.endswith("capabilities")
+        return httpx.Response(200, json={**MODEL.capability(drafting=False), "applicationSourceSha256": "c" * 64})
+    async with environment(tmp_path, official) as (_, client):
+        report = (await client.get("/v1/e2e/capabilities")).json()
+        assert report["applicationSourceSha256"] == "c" * 64
+        assert report["operations"]["e2e-draft"]["ready"] is False
+        await register(client)
+        assert (await client.get("/v1/e2e/capabilities")).json()["operations"]["e2e-draft"]["ready"] is True
 
 
 @pytest.mark.anyio
@@ -104,8 +468,7 @@ async def test_unavailable_official_falls_back_without_upload_to_legacy_and_keep
     async with environment(tmp_path) as (app, client):
         legacy = await register(client, {key: value for key, value in REGISTRATION.items() if key not in ("operations", "e2eModel")})
         replacement = await register(client)
-        pending = asyncio.create_task(upload(client))
-        try:
+        async with pending(upload(client)) as request:
             lease = await next_lease(client, replacement)
             assert lease["operation"] == "e2e-transcribe"
             assert lease["payload"]["tracks"][0]["bytes"] == len(wav())
@@ -113,10 +476,9 @@ async def test_unavailable_official_falls_back_without_upload_to_legacy_and_keep
             assert (await client.get(lease["audio"][0]["url"], headers=RELEASE_HEADERS)).status_code == 401
             audio = await client.get(lease["audio"][0]["url"], headers={**RELEASE_HEADERS, "Authorization": "Bearer " + lease["leaseToken"]})
             assert audio.content == wav()
-            completed = await client.post(f"/v1/jobs/{lease['jobId']}/complete", headers=RELEASE_HEADERS,
-                json={**replacement, "leaseToken": lease["leaseToken"], "result": timing()})
+            completed = await complete(client, replacement, lease, timing())
             assert completed.status_code == 200, completed.text
-            response = await pending
+            response = await request
             assert response.status_code == 200, response.text
             assert response.json()["tracks"][0]["e2e"]["graphSha256"] == MODEL.graphSha256
             assert response.json()["accessToken"] == OWNER
@@ -124,27 +486,27 @@ async def test_unavailable_official_falls_back_without_upload_to_legacy_and_keep
             assert not app.state.coordinator.jobs
             # Cache survives the HTTP operation without another donor execution.
             assert (await upload(client)).status_code == 200
-        finally:
-            if not pending.done(): pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
 
 
 @pytest.mark.anyio
 async def test_worker_cannot_complete_another_task_or_model(tmp_path):
-    async with environment(tmp_path) as (app, client):
+    async with environment(tmp_path) as (_, client):
         credentials = await register(client)
-        pending = asyncio.create_task(upload(client))
-        try:
+        async with pending(upload(client)) as request:
             lease = await next_lease(client, credentials)
-            invalid = timing("other-task")
-            response = await client.post(f"/v1/jobs/{lease['jobId']}/complete", headers=RELEASE_HEADERS,
-                json={**credentials, "leaseToken": lease["leaseToken"], "result": invalid})
-            assert response.status_code == 422
-            assert (await pending).status_code == 503
+            assert (await complete(client, credentials, lease, timing("other-task"))).status_code == 422
+            assert (await request).status_code == 503
             assert (await client.post("/v1/e2e/timing/lookup", headers=HEADERS, json={"taskId": "task"})).status_code == 404
-        finally:
-            if not pending.done(): pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_timing_must_be_ctc_timing_not_llm_rows(tmp_path):
+    async with environment(tmp_path) as (_, client):
+        credentials = await register(client)
+        async with pending(upload(client)) as request:
+            lease = await next_lease(client, credentials)
+            assert (await complete(client, credentials, lease, draft_text())).status_code == 422
+            assert (await request).status_code == 503
 
 
 @pytest.mark.anyio
@@ -153,7 +515,7 @@ async def test_healthy_compatible_official_wins_over_idle_donor(tmp_path):
     def official(request):
         calls.append(request.url.path)
         if request.url.path.endswith("capabilities"):
-            return httpx.Response(200, json=MODEL.capability())
+            return httpx.Response(200, json=MODEL.capability(drafting=False))
         assert request.url.path.endswith("transcribe")
         return httpx.Response(200, json=timing())
     async with environment(tmp_path, official) as (_, client):
@@ -168,7 +530,7 @@ async def test_healthy_compatible_official_wins_over_idle_donor(tmp_path):
 async def test_uncertain_official_post_is_not_replayed_on_donor(tmp_path):
     def official(request):
         if request.url.path.endswith("capabilities"):
-            return httpx.Response(200, json=MODEL.capability())
+            return httpx.Response(200, json=MODEL.capability(drafting=False))
         if request.url.path.endswith("lookup"):
             return httpx.Response(404)
         raise httpx.ReadTimeout("response lost after admission", request=request)
@@ -185,7 +547,7 @@ async def test_duplicate_upload_outliving_its_wait_answers_503(tmp_path):
     started, release = asyncio.Event(), asyncio.Event()
     async def official(request):
         if request.url.path.endswith("capabilities"):
-            return httpx.Response(200, json=MODEL.capability())
+            return httpx.Response(200, json=MODEL.capability(drafting=False))
         if request.url.path.endswith("transcribe"):
             started.set()
         await release.wait()  # The admitted POST stalls, then its reconciliation lookup outlives the deadline.
@@ -206,7 +568,7 @@ async def test_duplicate_upload_outliving_its_wait_answers_503(tmp_path):
 async def test_timing_beyond_cache_capacity_answers_503(tmp_path):
     def official(request):
         if request.url.path.endswith("capabilities"):
-            return httpx.Response(200, json=MODEL.capability())
+            return httpx.Response(200, json=MODEL.capability(drafting=False))
         return httpx.Response(200, json=timing())
     async with environment(tmp_path, official, cache_max_bytes=64) as (_, client):
         response = await upload(client)
@@ -221,44 +583,14 @@ async def test_release_is_checked_before_audio_is_parsed(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_draft_leases_use_owner_bound_timing_without_audio_or_owner_token(tmp_path):
-    async with environment(tmp_path) as (_, client):
-        donor = await register(client)
-        pending = asyncio.create_task(upload(client))
-        lease = await next_lease(client, donor)
-        completed = await client.post(f"/v1/jobs/{lease['jobId']}/complete", headers=RELEASE_HEADERS,
-            json={**donor, "leaseToken": lease["leaseToken"], "result": timing()})
-        assert completed.status_code == 200
-        assert (await pending).status_code == 200
-        pending = asyncio.create_task(client.post("/v1/e2e/draft", headers=HEADERS, json={"taskId": "task"}))
-        try:
-            lease = await next_lease(client, donor)
-            assert lease["operation"] == "e2e-draft"
-            assert lease["audio"] == []
-            assert "accessToken" not in lease["payload"]["timing"]
-            assert OWNER not in json.dumps(lease)
-            result = {"rows": [{"id": "row", "lane": "speaker", "startSeconds": 0, "endSeconds": .1, "text": "Да."}],
-                      "summary": {"taskId": "task"}, "models": timing()["models"]}
-            completed = await client.post(f"/v1/jobs/{lease['jobId']}/complete", headers=RELEASE_HEADERS,
-                json={**donor, "leaseToken": lease["leaseToken"], "result": result})
-            assert completed.status_code == 200, completed.text
-            response = await pending
-            assert response.status_code == 200, response.text
-            assert response.json()["rows"][0]["id"] == "row"
-        finally:
-            if not pending.done(): pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
-
-
-@pytest.mark.anyio
 @pytest.mark.parametrize("invalid", [
     {"privateValidation": True}, {"ready": 1},
-    {"neuralCpuFallback": 0}, {"llm": 0},
+    {"neuralCpuFallback": 0}, {"llm": 0}, {"llm": True},
 ])
 async def test_unadmitted_official_reports_never_receive_original_audio(tmp_path, invalid):
     def official(request):
         assert request.url.path.endswith("/capabilities"), "unadmitted host received Original audio"
-        return httpx.Response(200, json={**MODEL.capability(), **invalid})
+        return httpx.Response(200, json={**MODEL.capability(drafting=False), **invalid})
     async with environment(tmp_path, official, queue_seconds=1) as (_, client):
         assert (await client.get("/v1/e2e/capabilities")).status_code == 503
         assert (await upload(client)).status_code == 503

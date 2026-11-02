@@ -26,7 +26,7 @@ import re
 import secrets
 import tempfile
 import time
-from typing import BinaryIO, Literal, TypeVar
+from typing import Annotated, BinaryIO, Literal, TypeVar
 from urllib.parse import quote
 import uuid
 import wave
@@ -50,7 +50,8 @@ from .enhancement import (
     parse_multipart as parse_enhancement_multipart, read_multipart as read_enhancement_multipart,
 )
 from .inference_release import RELEASE_ID, RELEASE, RELEASE_HEADERS, RELEASE_HEADER, validate_punctuated_timing
-from .e2e_swarm import E2EModel, E2EPayload, E2EProgress, OPERATIONS as E2E_OPERATIONS, validate_result as validate_e2e_result, mount_routes as mount_e2e_routes
+from .e2e_swarm import (E2EModel, E2EPayload, E2EProgress, OPERATIONS as E2E_OPERATIONS, LegacyE2EModel,
+                        serves as e2e_serves, validate_result as validate_e2e_result, mount_routes as mount_e2e_routes)
 
 
 ALLOWED_ORIGIN_RE = (
@@ -125,6 +126,8 @@ class CoordinatorSettings:
     cache_max_bytes: int = 4 * 1024**3
     require_current_release: bool = False
     e2e_model: E2EModel | None = None
+    # A protocol-v1 (CTC-text) release kept for timing only, for clients that negotiate it; never drafting.
+    e2e_legacy_model: LegacyE2EModel | None = None
     e2e_backend_urls: tuple[str, ...] = ()
     e2e_remote_key: str = field(default="", repr=False)
 
@@ -147,12 +150,16 @@ class CoordinatorSettings:
             raise ValueError("max_workers must be positive")
         if not _http_urls(self.e2e_backend_urls):
             raise ValueError("e2e_backend_urls must contain HTTP(S) base URLs")
+        if self.e2e_legacy_model is not None and (
+                self.e2e_model is None or self.e2e_legacy_model.release == self.e2e_model.release):
+            raise ValueError("a legacy E2E timing release needs a different current E2E release")
 
     @classmethod
     def from_env(cls) -> CoordinatorSettings:
         urls = os.environ.get("COORDINATOR_BACKEND_URLS")
         defaults = cls()
         model_file = os.environ.get("COORDINATOR_E2E_MODEL_FILE")
+        legacy_file = os.environ.get("COORDINATOR_E2E_LEGACY_MODEL_FILE")
         key_file = os.environ.get("COORDINATOR_E2E_KEY_FILE")
         return cls(
             require_current_release=_flag_env("COORDINATOR_REQUIRE_CURRENT_RELEASE"),
@@ -160,23 +167,23 @@ class CoordinatorSettings:
             **{name: _positive_env(env, int(getattr(defaults, name))) for name, env in POSITIVE_ENV.items()},
             cache_dir=Path(os.environ.get("COORDINATOR_CACHE_DIR", defaults.cache_dir)),
             e2e_model=E2EModel.model_validate_json(Path(model_file).read_text()) if model_file else None,
+            e2e_legacy_model=LegacyE2EModel.model_validate_json(Path(legacy_file).read_text()) if legacy_file else None,
             e2e_backend_urls=_env_urls(os.environ.get("COORDINATOR_E2E_BACKEND_URLS", "")),
             e2e_remote_key=Path(key_file).read_text().strip() if key_file else "",
         )
 
 
 class WorkerBodyLimitMiddleware(BodyLimitMiddleware):
-    """Bound JSON bodies tightly; owner audio uploads and multipart WAV completions use the request limit."""
+    """Bound JSON bodies tightly; owner audio uploads (including Original audio re-sent with an E2E draft)
+    and multipart WAV completions use the request limit."""
 
     def limit(self, scope: Scope) -> int:
         path = scope["path"]
-        multipart_completion = (
-            path.startswith("/v1/jobs/") and path.endswith("/complete")
-            and dict(scope.get("headers", [])).get(b"content-type", b"").lower().startswith(b"multipart/form-data")
-        )
+        multipart = dict(scope.get("headers", [])).get(b"content-type", b"").lower().startswith(b"multipart/form-data")
+        if multipart and (path == "/v1/e2e/draft" or (path.startswith("/v1/jobs/") and path.endswith("/complete"))):
+            return self.max_bytes
         if (path.startswith(("/v1/workers/", "/v1/jobs/"))
-                or path in ("/v1/draft", "/v1/timing/lookup", "/v1/e2e/draft", "/v1/e2e/timing/lookup")
-        ) and not multipart_completion:
+                or path in ("/v1/draft", "/v1/timing/lookup", "/v1/e2e/draft", "/v1/e2e/timing/lookup")):
             return WORKER_BODY_BYTES
         return self.max_bytes
 
@@ -214,7 +221,7 @@ class RegisterBody(BaseModel):
         default_factory=lambda: ["transcribe", "draft"], min_length=1, max_length=5,
     )
     enhancementModel: EnhancementModel | None = None
-    e2eModel: E2EModel | None = None
+    e2eModel: Annotated[E2EModel | LegacyE2EModel, Field(discriminator="protocol")] | None = None
 
     @model_validator(mode="after")
     def consistent_capabilities(self) -> RegisterBody:
@@ -223,10 +230,12 @@ class RegisterBody(BaseModel):
         if ("enhance" in self.operations) != (self.enhancementModel is not None):
             raise ValueError("enhancement operation requires exactly one model capability")
         replacement_operations = set(self.operations) & E2E_OPERATIONS
-        if bool(replacement_operations) != (self.e2eModel is not None) or (
-            replacement_operations and replacement_operations != E2E_OPERATIONS
+        if bool(replacement_operations) != (self.e2eModel is not None):
+            raise ValueError("shared E2E operations require their model capability")
+        if isinstance(self.e2eModel, E2EModel) and replacement_operations != (
+            E2E_OPERATIONS if self.e2eModel.llm is not None else {"e2e-transcribe"}
         ):
-            raise ValueError("shared E2E requires its model capability and both replacement operations")
+            raise ValueError("shared E2E advertises timing, and drafting exactly when its LLM text decoder is proved")
         return self
 
     @field_validator("modelRelease")
@@ -432,11 +441,11 @@ class Worker:
     client_id: str | None = None
     last_poll: float | None = None
     throughput: dict[str, float] = field(default_factory=dict)
-    e2e_model: E2EModel | None = None
+    e2e_model: E2EModel | LegacyE2EModel | None = None
 
     def accepts(self, job: Job) -> bool:
         return job.operation in self.operations and (
-            job.operation not in E2E_OPERATIONS or self.e2e_model == job.payload.e2eModel
+            job.operation not in E2E_OPERATIONS or e2e_serves(self.e2e_model, job.operation, job.payload.e2eModel)
         ) and (
             job.operation != "enhance" or (
                 # Same model id (its graph is pinned by the schema); sha256 hashes client source
@@ -503,7 +512,8 @@ class Job:
                 {"fieldName": track.fieldName,
                  "url": f"/v1/jobs/{self.job_id}/audio/{quote(track.fieldName, safe='')}"}
                 for track in self.payload.tracks
-            ] if self.operation in ("transcribe", "enhance", "e2e-transcribe") else [],
+            ] if self.operation in ("transcribe", "enhance", "e2e-transcribe")
+            or (self.operation == "e2e-draft" and self.paths) else [],
         }
 
     @cached_property
@@ -987,7 +997,18 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
 
     @service.post("/v1/workers/register")
     async def register(body: RegisterBody) -> dict[str, str]:
-        if body.e2eModel is not None and body.e2eModel != resolved.e2e_model:
+        operations, e2e_model = tuple(body.operations), body.e2eModel
+        if isinstance(e2e_model, LegacyE2EModel):
+            if e2e_model == resolved.e2e_legacy_model:
+                # The configured legacy release times for clients that negotiate it; CTC-text drafting never.
+                operations = tuple(op for op in operations if op != "e2e-draft")
+            else:
+                # Other CTC-text donors keep their other operations; they never time or draft.
+                operations, e2e_model = tuple(op for op in operations if op not in E2E_OPERATIONS), None
+                if not operations:
+                    raise HTTPException(426, "this Gold version's shared E2E model is retired; update Gold Drafting to volunteer")
+        elif e2e_model is not None and (resolved.e2e_model is None or e2e_model not in (
+                resolved.e2e_model, resolved.e2e_model.timing())):
             raise HTTPException(426, "coordinator is not configured for this L0 replacement model")
         state.prune()
         if len(state.workers) >= resolved.max_workers:
@@ -995,11 +1016,11 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         worker_id = str(uuid.uuid4())
         token = secrets.token_urlsafe(32)
         state.workers[worker_id] = Worker(
-            token, time.monotonic(), operations=tuple(body.operations),
+            token, time.monotonic(), operations=operations,
             enhancement_model=body.enhancementModel,
             max_lease_bytes=body.maxLeaseBytes,
             client_id=body.clientId,
-            e2e_model=body.e2eModel,
+            e2e_model=e2e_model,
         )
         return {"workerId": worker_id, "token": token}
 
@@ -1073,7 +1094,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         job = authorized_job(job_id, lease_token)
         if field_name not in job.paths:
             raise HTTPException(404, "audio field not found")
-        if job.operation in ("enhance", "e2e-transcribe"):
+        if job.operation in ("enhance", "e2e-transcribe", "e2e-draft"):
             return LockedAudioResponse(job, lease_token, field_name)
         return FileResponse(job.paths[field_name], media_type="audio/wav", filename=job.filename(field_name))
 
