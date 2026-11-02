@@ -87,7 +87,8 @@ def test_rpc_progress_does_not_renew_absolute_deadline(monkeypatch):
 
 
 @pytest.mark.parametrize("value", ["nan", "inf", "1e300", "0", "-5", "eight"])
-def test_rpc_rejects_unusable_timeout_before_sending(monkeypatch, value):
+def test_contract_C_RPC_1_rpc_rejects_unusable_timeout_before_sending(monkeypatch, value):
+    """contract C-RPC-1: unusable BABEL_INFERENCE_RPC_SECONDS is rejected before anything is sent."""
     # nan blocked forever in Queue.get, inf/huge raised OverflowError after the request was
     # written (its late reply then desynchronized the next call), 0/negative killed the backend.
     engine, pipe, stopped = rpc_engine(monkeypatch, [])

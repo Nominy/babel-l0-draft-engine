@@ -407,7 +407,8 @@ async def test_legacy_task_only_cache_is_invalidated_before_retranscription(tmp_
 
 
 @pytest.mark.anyio
-async def test_timing_cached_without_release_enforcement_is_recomputed_once_enforced() -> None:
+async def test_contract_C_RELEASE_1_timing_cached_without_release_enforcement_is_recomputed_once_enforced() -> None:
+    """contract C-RELEASE-1: cached timing the enforced release would reject is recomputed, not served."""
     unpunctuated = timing_result()
     for track in unpunctuated["tracks"]:
         del track["punctuationLabels"]
@@ -765,7 +766,8 @@ async def test_multipart_and_body_limits_prevent_dispatch() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("path", ["/v1/draft", "/v1/timing/lookup"])
-async def test_public_task_json_bodies_use_the_json_limit_not_the_upload_limit(monkeypatch, path: str) -> None:
+async def test_contract_C_HTTP_1_public_task_json_bodies_use_the_json_limit_not_the_upload_limit(monkeypatch, path: str) -> None:
+    """contract C-HTTP-1: public /v1/draft and /v1/timing/lookup JSON bodies are bounded by the JSON limit."""
     monkeypatch.setattr(coordinator_module, "WORKER_BODY_BYTES", 64)
     upstream = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
     app = create_app(settings(), client=upstream)
@@ -777,7 +779,8 @@ async def test_public_task_json_bodies_use_the_json_limit_not_the_upload_limit(m
 
 
 @pytest.mark.anyio
-async def test_oversized_worker_json_answers_413_not_a_parse_error(monkeypatch) -> None:
+async def test_contract_C_HTTP_1_oversized_worker_json_answers_413_not_a_parse_error(monkeypatch) -> None:
+    """contract C-HTTP-1: an oversized JSON body answers 413, not a 400 parse error."""
     monkeypatch.setattr(coordinator_module, "WORKER_BODY_BYTES", 64)
     upstream = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(503)))
     app = create_app(settings(), client=upstream)

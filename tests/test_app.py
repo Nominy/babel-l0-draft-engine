@@ -412,7 +412,8 @@ async def test_draft_requires_proxy_header() -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("mutate", ["unknown-preserved-lane", "duplicate-timing-lane"])
-async def test_draft_rejects_options_that_do_not_match_the_timing(mutate: str) -> None:
+async def test_contract_C_HTTP_2_draft_rejects_options_that_do_not_match_the_timing(mutate: str) -> None:
+    """contract C-HTTP-2: /v1/draft options that do not match the timing answer 422, not 500."""
     class Formatter:
         def format_rows(self, rows):
             return [" ".join(row) for row in rows]

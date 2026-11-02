@@ -283,7 +283,8 @@ def test_s2_range_is_the_model_input_and_one_babel_row() -> None:
     ]
 
 
-def test_word_ending_on_final_gigaam_frame_is_kept_despite_float_error() -> None:
+def test_contract_C_ASR_1_word_ending_on_final_gigaam_frame_is_kept_despite_float_error() -> None:
+    """contract C-ASR-1: word ending on final GigaAM frame is kept, its end clamped to the segment."""
     # GigaAM: end = (last_frame + 1) * (samples / 16000 / frames); 35 frames of 1.4s
     # yields 1.4000000000000001, a hair past the 22,400-sample segment end.
     final_frame_end = 22_400 / 16_000 / 35 * 35

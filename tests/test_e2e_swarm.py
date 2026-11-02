@@ -247,7 +247,8 @@ def test_v4g_timing_identity_matches_the_previous_deployment_so_its_cached_timin
 
 
 @pytest.mark.anyio
-async def test_timing_cached_under_an_older_release_is_retimed_with_the_current_model(tmp_path):
+async def test_contract_C_RELEASE_1_timing_cached_under_an_older_release_is_retimed_with_the_current_model(tmp_path):
+    """contract C-RELEASE-1: timing cached under an older release is re-timed with the current model."""
     old = MODEL.model_copy(update={"release": "replacement-last-week"})
     old_timing = timing()
     old_timing["models"]["release"] = old_timing["tracks"][0]["e2e"]["releaseId"] = old.release
@@ -267,7 +268,8 @@ async def test_timing_cached_under_an_older_release_is_retimed_with_the_current_
 
 
 @pytest.mark.anyio
-async def test_timing_only_worker_times_but_drafting_gets_typed_no_capacity(tmp_path):
+async def test_contract_C_SWARM_1_timing_only_worker_times_but_drafting_gets_typed_no_capacity(tmp_path):
+    """contract C-SWARM-1: a timing-only (non-LLM) worker never drafts; drafting gets a typed no-capacity error."""
     async with environment(tmp_path) as (app, client):
         worker = await register(client, TIMING_REGISTRATION)
         report = (await client.get("/v1/e2e/capabilities")).json()
@@ -283,7 +285,8 @@ async def test_timing_only_worker_times_but_drafting_gets_typed_no_capacity(tmp_
 
 
 @pytest.mark.anyio
-async def test_v4g_donor_times_for_v4g_clients_only_and_never_drafts(tmp_path):
+async def test_contract_C_V4G_1_v4g_donor_times_for_v4g_clients_only_and_never_drafts(tmp_path):
+    """contract C-V4G-1: a v4g donor times for v4g clients only and never drafts."""
     async with environment(tmp_path, e2e_legacy_model=LEGACY) as (app, client):
         donor = await register(client, LEGACY_REGISTRATION)
         assert app.state.coordinator.workers[donor["workerId"]].operations == ("e2e-transcribe",)
@@ -310,7 +313,8 @@ async def test_v4g_donor_times_for_v4g_clients_only_and_never_drafts(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_v4g_and_current_release_work_never_cross(tmp_path):
+async def test_contract_C_V4G_1_v4g_and_current_release_work_never_cross(tmp_path):
+    """contract C-V4G-1: v4g and current-release work never cross."""
     async with environment(tmp_path, e2e_legacy_model=LEGACY) as (_, client):
         v4g = await register(client, LEGACY_REGISTRATION)
         current = await register(client)
@@ -348,7 +352,8 @@ async def test_unserved_ctc_donor_keeps_enhancement_but_never_times_or_drafts(tm
 
 
 @pytest.mark.anyio
-async def test_draft_request_without_llm_opt_in_is_refused_with_a_typed_error(tmp_path):
+async def test_contract_C_SWARM_1_draft_request_without_llm_opt_in_is_refused_with_a_typed_error(tmp_path):
+    """contract C-SWARM-1: a draft request without the LLM opt-in is refused with a typed error."""
     async with environment(tmp_path) as (app, client):
         worker = await register(client)
         await timed(client, worker)
@@ -420,7 +425,8 @@ def decoder_never_ran(text):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("tamper", [without_llm_evidence, other_decoder, ctc_rows, other_audio, decoder_never_ran])
-async def test_drafts_without_llm_text_of_the_timed_audio_are_rejected(tmp_path, tamper):
+async def test_contract_C_SWARM_1_drafts_without_llm_text_of_the_timed_audio_are_rejected(tmp_path, tamper):
+    """contract C-SWARM-1: drafts lacking LLM text of the timed audio are rejected."""
     async with environment(tmp_path) as (_, client):
         worker = await register(client)
         await timed(client, worker)
@@ -434,7 +440,8 @@ async def test_drafts_without_llm_text_of_the_timed_audio_are_rejected(tmp_path,
 
 
 @pytest.mark.anyio
-async def test_draft_resend_with_a_lane_the_timing_lacked_drafts_the_timed_lane_with_its_own_audio(tmp_path):
+async def test_contract_C_LANES_1_draft_resend_with_a_lane_the_timing_lacked_drafts_the_timed_lane_with_its_own_audio(tmp_path):
+    """contract C-LANES-1: a re-send with a lane the timing lacked drafts the timed lane with its own audio."""
     # Timed while only one speaker's audio was captured; the 428 re-send has both and numbers its fields anew.
     async with environment(tmp_path) as (app, client):
         worker = await register(client)
@@ -459,7 +466,34 @@ async def test_draft_resend_with_a_lane_the_timing_lacked_drafts_the_timed_lane_
 
 
 @pytest.mark.anyio
-async def test_draft_resend_in_another_field_order_is_leased_in_the_timing_order(tmp_path):
+async def test_contract_C_LANES_1_two_workers_with_different_caches_render_the_resend_on_the_timing_lanes(tmp_path):
+    """contract C-LANES-1: a re-send drafted on a second worker whose cache differs still succeeds on the timing's lanes."""
+    # Worker A timed while only the speaker was captured; the client's re-send carries both lanes (its cache differs
+    # from A's). The draft lease goes to worker B, which never saw A's input, and must still render the timed lane.
+    async with environment(tmp_path) as (app, client):
+        timer = await register(client, TIMING_REGISTRATION)
+        await timed(client, timer)
+        drafter = await register(client)
+        async with pending(draft_with_audio(client, lanes=REORDERED)) as request:
+            lease = await next_lease(client, drafter)
+            assert lease["operation"] == "e2e-draft"
+            assert leased_lanes(lease) == list(SPEAKER)
+            assert await leased_audio(client, lease) == [AUDIO["speaker"]]
+            assert (await complete(client, drafter, lease, draft_result())).status_code == 200
+            response = await request
+            assert response.status_code == 200, response.text
+            assert [row["lane"] for row in response.json()["rows"]] == ["speaker"]
+        async with pending(draft(client)) as request:  # later drafts render from the cached LLM text
+            lease = await next_lease(client, drafter)
+            assert lease["audio"] == []
+            assert (await complete(client, drafter, lease, draft_result())).status_code == 200
+            assert (await request).status_code == 200
+        assert not app.state.coordinator.jobs
+
+
+@pytest.mark.anyio
+async def test_contract_C_LANES_1_draft_resend_in_another_field_order_is_leased_in_the_timing_order(tmp_path):
+    """contract C-LANES-1: a re-send in another field order is leased in the timing's lane order."""
     async with environment(tmp_path) as (_, client):
         worker = await register(client)
         async with pending(upload(client, lanes=BOTH)) as request:
@@ -484,7 +518,8 @@ async def test_draft_resend_in_another_field_order_is_leased_in_the_timing_order
 
 
 @pytest.mark.anyio
-async def test_draft_resend_missing_a_timed_lane_is_refused_with_a_typed_conflict(tmp_path):
+async def test_contract_C_LANES_2_draft_resend_missing_a_timed_lane_is_refused_with_a_typed_conflict(tmp_path):
+    """contract C-LANES-2: a re-send missing a timed lane is refused with a typed 409 conflict."""
     async with environment(tmp_path) as (app, client):
         worker = await register(client)
         async with pending(upload(client, lanes=BOTH)) as request:
@@ -503,7 +538,8 @@ async def test_draft_resend_missing_a_timed_lane_is_refused_with_a_typed_conflic
 
 
 @pytest.mark.anyio
-async def test_owner_retimes_changed_original_input_replacing_the_cached_timing(tmp_path):
+async def test_contract_C_LANES_3_owner_retimes_changed_original_input_replacing_the_cached_timing(tmp_path):
+    """contract C-LANES-3: the owner re-times changed Original input; other owners' timings are untouched."""
     async with environment(tmp_path) as (app, client):
         worker = await register(client)
         await timed(client, worker)
@@ -620,7 +656,8 @@ async def test_unavailable_official_falls_back_without_upload_to_legacy_and_keep
 
 
 @pytest.mark.anyio
-async def test_worker_cannot_complete_another_task_or_model(tmp_path):
+async def test_contract_C_JOB_1_worker_cannot_complete_another_task_or_model(tmp_path):
+    """contract C-JOB-1: a worker cannot complete another task's or model's job."""
     async with environment(tmp_path) as (_, client):
         credentials = await register(client)
         async with pending(upload(client)) as request:
@@ -674,7 +711,8 @@ async def test_uncertain_official_post_is_not_replayed_on_donor(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_duplicate_upload_outliving_its_wait_answers_503(tmp_path):
+async def test_contract_C_BUSY_1_duplicate_upload_outliving_its_wait_answers_503(tmp_path):
+    """contract C-BUSY-1: a duplicate upload outliving its wait on the first flight answers 503."""
     started, release = asyncio.Event(), asyncio.Event()
     async def official(request):
         if request.url.path.endswith("capabilities"):
@@ -696,7 +734,8 @@ async def test_duplicate_upload_outliving_its_wait_answers_503(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_timing_beyond_cache_capacity_answers_503(tmp_path):
+async def test_contract_C_BUSY_1_timing_beyond_cache_capacity_answers_503(tmp_path):
+    """contract C-BUSY-1: a timing beyond the cache capacity answers 503."""
     def official(request):
         if request.url.path.endswith("capabilities"):
             return httpx.Response(200, json=MODEL.capability(drafting=False))

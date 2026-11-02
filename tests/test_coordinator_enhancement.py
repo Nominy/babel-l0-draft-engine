@@ -887,7 +887,8 @@ async def test_oversized_result_is_rejected_before_reading_and_worker_can_finish
 
 
 @pytest.mark.anyio
-async def test_worker_registry_is_bounded_and_prunes_idle_workers_first(tmp_path: Path) -> None:
+async def test_contract_C_WORKERS_1_worker_registry_is_bounded_and_prunes_idle_workers_first(tmp_path: Path) -> None:
+    """contract C-WORKERS-1: worker registrations are capped (COORDINATOR_MAX_WORKERS); idle workers are pruned first."""
     async with environment(tmp_path, max_workers=2, worker_idle_seconds=0.05) as (_, client):
         await register(client)
         await register(client)
