@@ -46,6 +46,7 @@ WORD = re.compile(r"\w+")
 LLM_DRAFTING_REQUIRED = "llm-drafting-required"
 NO_LLM_DRAFTING_CAPACITY = "no-llm-drafting-capacity"
 ORIGINAL_AUDIO_REQUIRED = "original-audio-required"
+ORIGINAL_AUDIO_LANE_MISSING = "original-audio-lane-missing"
 
 
 class E2EError(HTTPException):
@@ -249,6 +250,23 @@ def input_identity(task_id: str, tracks: list[E2ETrackSpec], model: E2EModel | L
     used, so their cached timings stay valid)."""
     return hashlib.sha256(E2EPayload(taskId=task_id, tracks=tracks, e2eModel=model)
                           .model_dump_json(exclude={"draftText"}).encode()).hexdigest()
+
+
+def bind_to_timing(timed: list[E2ETrackSpec], uploaded: list[E2ETrackSpec],
+                   paths: dict[str, Path]) -> tuple[list[E2ETrackSpec], dict[str, Path]]:
+    """Re-sent Original audio bound to the timing's lanes: each timed lane's upload, in the timing's order and under
+    its field name. The client numbers fields by the lanes it captured now, which can differ from timing time (a lane
+    then missing, another order); lanes the timing lacks are not drafted. Result validation then binds the draft's
+    PCM to the timing's per-lane digests."""
+    by_lane = {track.lane: track for track in uploaded}
+    missing = [track.lane for track in timed if track.lane not in by_lane]
+    if missing:
+        raise E2EError(409, ORIGINAL_AUDIO_LANE_MISSING,
+                       "This task was timed with Original audio of " + ", ".join(f"'{t.lane}'" for t in timed)
+                       + "; the re-sent audio lacks " + ", ".join(f"'{lane}'" for lane in missing)
+                       + ". Play the task audio so every timed speaker is captured, then draft again.")
+    return ([by_lane[t.lane].model_copy(update={"fieldName": t.fieldName}) for t in timed],
+            {t.fieldName: paths[by_lane[t.lane].fieldName] for t in timed})
 
 
 def _check_execution(models: dict, model: E2EModel | LegacyE2EModel, llm: bool) -> None:
@@ -629,9 +647,8 @@ def mount_routes(service, state, settings, transport):
                             raise ValueError("invalid preserved row identities")
                 except (ValueError, KeyError) as exc:
                     raise HTTPException(422, "invalid shared E2E draft request") from exc
-                if uploaded is not None and [(t.lane, t.fieldName) for t in uploaded] != [
-                        (t.lane, t.fieldName) for t in tracks]:
-                    raise HTTPException(409, "Original audio lanes differ from this task's timing")
+                if uploaded is not None:
+                    uploaded, paths = bind_to_timing(tracks, uploaded, paths)
                 identity = input_identity(body.taskId, tracks, model)
                 draft_text = None if uploaded is not None else draft_text_cache.get(body.taskId, token, identity)
                 if uploaded is None and draft_text is None:
@@ -666,10 +683,8 @@ def mount_routes(service, state, settings, transport):
                 cached = cache.get(payload.taskId, token, identity)
                 if cached is not None and cached.models.get("release") == model.release:
                     return cached.model_dump(exclude_none=True)
-                # Timing of an older model release is replaced by the current model's, never pinned forever.
-                previous = cache.get(payload.taskId, token)
-                if previous is not None and previous.models.get("release") == model.release:
-                    raise HTTPException(409, "task belongs to different Original input")
+                # A cached timing of other input is replaced, never pinned forever: an older release's, or Original
+                # audio the owner has since re-captured (e.g. with a lane that was missing at timing time).
                 key = _timing_key(payload.taskId, token)
                 if key in flights:
                     existing, future = flights[key]

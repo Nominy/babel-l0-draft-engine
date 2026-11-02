@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+import copy
 import json
 import struct
 
@@ -38,10 +39,17 @@ def anyio_backend():
     return "asyncio"
 
 
-def wav():
-    data = b"\x00\x10" * 1600
+def wav(sample=b"\x00\x10"):
+    data = sample * 1600
     return b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt " + struct.pack(
         "<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16) + b"data" + struct.pack("<I", len(data)) + data
+
+
+# Each lane's own Original audio, and lane -> multipart field declarations.
+AUDIO = {"speaker": wav(), "peer": wav(b"\x00\x20")}
+SPEAKER = (("speaker", "audio:1"),)
+BOTH = (("speaker", "audio:1"), ("peer", "audio:2"))
+REORDERED = (("peer", "audio:1"), ("speaker", "audio:2"))
 
 
 def timing(task="task"):
@@ -63,6 +71,17 @@ def legacy_timing(task="task"):
                                      decodeConfigSha256=LEGACY.decoderSha256)
     value["models"]["release"] = LEGACY.release
     value["models"]["execution"]["model"] = LEGACY.identity()
+    return value
+
+
+def with_peer(value):
+    """``value`` (timing or LLM row text) with a second lane, ``peer``, of other Original audio."""
+    peer = copy.deepcopy(value["tracks"][0])
+    peer.update(lane="peer", pcmSha256="c" * 64)
+    peer["segments"][0]["id"] = "peer-row"
+    for token in peer["tokens"]:
+        token["id"] = "peer:" + token["id"]
+    value["tracks"].append(peer)
     return value
 
 
@@ -94,6 +113,12 @@ def draft_result(text=None, row_text=LLM_ROW, end=.1):
             "summary": {"taskId": "task"}, "models": text["models"], "draftText": text}
 
 
+def both_lanes_draft_result():
+    result = draft_result(with_peer(draft_text()))
+    result["rows"].append({**result["rows"][0], "id": "peer-row", "lane": "peer"})
+    return result
+
+
 @asynccontextmanager
 async def environment(tmp_path, handler=None, queue_seconds=60, **changes):
     def unavailable(request):
@@ -117,22 +142,34 @@ async def register(client, body=None):
     return response.json()
 
 
-async def upload(client, task="task", token=OWNER, release=MODEL.release):
+def originals(task, lanes, **body):
+    """A multipart Original audio upload declaring ``lanes`` as (lane, field) pairs, each with its own audio."""
+    return {"data": {"payload": json.dumps({"taskId": task, **body, "tracks": [
+                {"lane": lane, "fieldName": field} for lane, field in lanes]})},
+            "files": {field: (f"{lane}.wav", AUDIO[lane], "audio/wav") for lane, field in lanes}}
+
+
+async def upload(client, task="task", token=OWNER, release=MODEL.release, lanes=SPEAKER):
     return await client.post("/v1/e2e/transcribe",
         headers={**HEADERS, "Authorization": f"Bearer {token}", "X-Babel-E2E-Release": release},
-        data={"payload": json.dumps({"taskId": task, "tracks": [{"lane": "speaker", "fieldName": "audio:1"}]})},
-        files={"audio:1": ("source.wav", wav(), "audio/wav")})
+        **originals(task, lanes))
 
 
 def draft(client, **body):
     return client.post("/v1/e2e/draft", headers=HEADERS, json={"taskId": "task", "text": "llm", **body})
 
 
-def draft_with_audio(client):
-    return client.post("/v1/e2e/draft", headers=HEADERS,
-        data={"payload": json.dumps({"taskId": "task", "text": "llm",
-                                     "tracks": [{"lane": "speaker", "fieldName": "audio:1"}]})},
-        files={"audio:1": ("source.wav", wav(), "audio/wav")})
+def draft_with_audio(client, lanes=SPEAKER):
+    return client.post("/v1/e2e/draft", headers=HEADERS, **originals("task", lanes, text="llm"))
+
+
+async def leased_audio(client, lease):
+    return [(await client.get(audio["url"], headers={**RELEASE_HEADERS, "Authorization": "Bearer " + lease["leaseToken"]}))
+            .content for audio in lease["audio"]]
+
+
+def leased_lanes(lease):
+    return [(track["lane"], track["fieldName"]) for track in lease["payload"]["tracks"]]
 
 
 async def next_lease(client, credentials):
@@ -394,6 +431,100 @@ async def test_drafts_without_llm_text_of_the_timed_audio_are_rejected(tmp_path,
             assert (await complete(client, worker, lease, draft_result(text))).status_code == 422
             assert (await request).status_code == 503
         assert (await draft(client)).json()["code"] == "original-audio-required"
+
+
+@pytest.mark.anyio
+async def test_draft_resend_with_a_lane_the_timing_lacked_drafts_the_timed_lane_with_its_own_audio(tmp_path):
+    # Timed while only one speaker's audio was captured; the 428 re-send has both and numbers its fields anew.
+    async with environment(tmp_path) as (app, client):
+        worker = await register(client)
+        await timed(client, worker)
+        assert (await draft(client)).json()["code"] == "original-audio-required"
+        async with pending(draft_with_audio(client, lanes=REORDERED)) as request:
+            lease = await next_lease(client, worker)
+            assert leased_lanes(lease) == list(SPEAKER)
+            assert await leased_audio(client, lease) == [AUDIO["speaker"]]
+            # The draft stays bound to the timing's PCM: the peer's (or any other) audio never passes.
+            text = draft_text()
+            other_audio(text)
+            assert (await complete(client, worker, lease, draft_result(text))).status_code == 422
+            assert (await request).status_code == 503
+        async with pending(draft_with_audio(client, lanes=REORDERED)) as request:
+            lease = await next_lease(client, worker)
+            assert (await complete(client, worker, lease, draft_result())).status_code == 200
+            response = await request
+            assert response.status_code == 200, response.text
+            assert [row["lane"] for row in response.json()["rows"]] == ["speaker"]
+        assert not app.state.coordinator.jobs
+
+
+@pytest.mark.anyio
+async def test_draft_resend_in_another_field_order_is_leased_in_the_timing_order(tmp_path):
+    async with environment(tmp_path) as (_, client):
+        worker = await register(client)
+        async with pending(upload(client, lanes=BOTH)) as request:
+            lease = await next_lease(client, worker)
+            assert (await complete(client, worker, lease, with_peer(timing()))).status_code == 200
+            assert (await request).status_code == 200
+        async with pending(draft_with_audio(client, lanes=REORDERED)) as request:
+            lease = await next_lease(client, worker)
+            assert leased_lanes(lease) == list(BOTH)
+            assert await leased_audio(client, lease) == [AUDIO["speaker"], AUDIO["peer"]]
+            swapped = both_lanes_draft_result()
+            for track, digest in zip(swapped["draftText"]["tracks"], ("c" * 64, "a" * 64)):
+                track["pcmSha256"] = digest
+            assert (await complete(client, worker, lease, swapped)).status_code == 422
+            assert (await request).status_code == 503
+        async with pending(draft_with_audio(client, lanes=REORDERED)) as request:
+            lease = await next_lease(client, worker)
+            assert (await complete(client, worker, lease, both_lanes_draft_result())).status_code == 200
+            response = await request
+            assert response.status_code == 200, response.text
+            assert [row["lane"] for row in response.json()["rows"]] == ["speaker", "peer"]
+
+
+@pytest.mark.anyio
+async def test_draft_resend_missing_a_timed_lane_is_refused_with_a_typed_conflict(tmp_path):
+    async with environment(tmp_path) as (app, client):
+        worker = await register(client)
+        async with pending(upload(client, lanes=BOTH)) as request:
+            lease = await next_lease(client, worker)
+            assert (await complete(client, worker, lease, with_peer(timing()))).status_code == 200
+            assert (await request).status_code == 200
+        for lanes in (SPEAKER, (("peer", "audio:1"),)):
+            response = await draft_with_audio(client, lanes=lanes)
+            assert response.status_code == 409
+            body = response.json()
+            assert body["code"] == "original-audio-lane-missing"
+            missing = "'peer'" if lanes == SPEAKER else "'speaker'"
+            assert body["detail"].endswith(f"lacks {missing}. Play the task audio so every timed speaker is captured, "
+                                           "then draft again.")
+        assert not app.state.coordinator.jobs
+
+
+@pytest.mark.anyio
+async def test_owner_retimes_changed_original_input_replacing_the_cached_timing(tmp_path):
+    async with environment(tmp_path) as (app, client):
+        worker = await register(client)
+        await timed(client, worker)
+        # The peer's audio has since been captured: the same owner re-times the task with both lanes.
+        async with pending(upload(client, lanes=BOTH)) as request:
+            lease = await next_lease(client, worker)
+            assert (lease["operation"], leased_lanes(lease)) == ("e2e-transcribe", list(BOTH))
+            assert (await complete(client, worker, lease, with_peer(timing()))).status_code == 200
+            assert (await request).status_code == 200
+        lookup = await client.post("/v1/e2e/timing/lookup", headers=HEADERS, json={"taskId": "task"})
+        assert [track["lane"] for track in lookup.json()["tracks"]] == ["speaker", "peer"]
+        assert (await upload(client, lanes=BOTH)).status_code == 200  # same input: the replacement is cached
+        assert not app.state.coordinator.jobs
+        # Another owner's timing of the same task is untouched by this owner's re-timing.
+        assert (await client.post("/v1/e2e/timing/lookup", headers={**HEADERS, "Authorization": "Bearer " + "z" * 43},
+                                  json={"taskId": "task"})).status_code == 404
+        async with pending(draft_with_audio(client, lanes=BOTH)) as request:
+            lease = await next_lease(client, worker)
+            assert leased_lanes(lease) == list(BOTH)
+            assert (await complete(client, worker, lease, both_lanes_draft_result())).status_code == 200
+            assert (await request).status_code == 200
 
 
 @pytest.mark.anyio

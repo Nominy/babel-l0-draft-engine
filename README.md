@@ -216,13 +216,19 @@ official application's identity.
 `POST /v1/e2e/transcribe` accepts one or two declared mono Original WAVs. Donors
 verify each upload's SHA-256 and length before inference. The coordinator validates
 task/lane/model ownership, records the completed timing and uses it for
-`/v1/e2e/timing/lookup` and `/v1/e2e/draft`.
+`/v1/e2e/timing/lookup` and `/v1/e2e/draft`. The same input is answered from the
+owner's cached timing; other Original input of the same owner (an older release, or
+re-captured audio such as a lane that was missing before) is re-timed and replaces it.
 
 `POST /v1/e2e/draft` requires `"text": "llm"`. Errors carry a JSON `code` beside
 `detail`: `llm-drafting-required` (426, a client that did not opt in to LLM rows or negotiated the legacy release),
 `no-llm-drafting-capacity` (503, no idle LLM donor), `original-audio-required`
 (428, no cached LLM row text yet: re-send as multipart `payload` with `tracks` plus
-the timed `audio:N` Original WAVs). The first draft leases the Original audio to an
+the timed `audio:N` Original WAVs), `original-audio-lane-missing` (409, the re-send
+lacks a lane the task was timed with). A re-send is bound to the timing by lane: each
+timed lane's audio is leased in the timing's order under its field name, whatever
+fields or extra lanes the client sent, and the result must carry the timing's per-lane
+PCM digests. The first draft leases the Original audio to an
 LLM donor, which returns the rows and the LLM row text (`draftText`); the
 coordinator caches that text bound to owner and timing input (`e2e-llm-v2-`
 namespace) so later drafts and single-row drafts are render-only leases without
