@@ -450,8 +450,8 @@ class DraftEngine:
     ]:
         """Prepare each lane in payload order; the returned dicts keep that order."""
         expected_lanes = [track.lane for track in payload.tracks]
-        if set(audio_paths) != set(expected_lanes) or len(audio_paths) != 2:
-            raise DraftInputError("audio paths must match exactly two payload lanes")
+        if set(audio_paths) != set(expected_lanes) or len(audio_paths) != len(expected_lanes):
+            raise DraftInputError("audio paths must match exactly the payload lanes")
         preprocessing = (
             payload.options.preprocessing
             if payload.options is not None and payload.options.preprocessing is not None

@@ -1,7 +1,8 @@
 """Ephemeral swarm enhancement wire validation; never performs inference or caches audio.
 
-Both uploads are original WAVs. Only the matching model capability may process them;
-outputs retain the original clock and identity and are canonical mono PCM16 WAVs.
+Every upload is an original WAV, one per declared lane (``audio:1`` … ``audio:N``, N in 1..8).
+Only the matching model capability may process them; outputs retain the original clock and
+identity and are canonical mono PCM16 WAVs.
 """
 from __future__ import annotations
 
@@ -28,6 +29,9 @@ SOURCE_GRAPH_SHA256 = "2f18c8f7ff10a2702d6243ce1230db9e73e6804dd6cd7b20d8e191ee0
 AUDIO_CHUNK_BYTES = 512 * 1024
 COPY_BYTES = 1024 * 1024
 PAYLOAD_BYTES = 64 * 1024
+# Speaker lanes per request: audio:1 … audio:N, 1-based and contiguous in declared track order.
+MAX_TRACKS = 8
+AUDIO_FIELDS = tuple(f"audio:{index}" for index in range(1, MAX_TRACKS + 1))
 Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Identifier = Annotated[str, Field(min_length=1, max_length=256)]
 ClientId = Annotated[
@@ -65,14 +69,15 @@ class TrackIdentity(EnhancementSchema):
 
 
 class EnhancementTrack(TrackIdentity):
-    fieldName: Literal["audio:1", "audio:2"]
+    # EnhancementPayload pins each field to its 1-based position in the track list.
+    fieldName: str
 
 
 class EnhancementPayload(EnhancementSchema):
     taskId: Identifier
     clientId: ClientId | None = None
     model: EnhancementModel
-    tracks: list[EnhancementTrack] = Field(min_length=2, max_length=2)
+    tracks: list[EnhancementTrack] = Field(min_length=1, max_length=MAX_TRACKS)
 
     @field_validator("taskId")
     @classmethod
@@ -81,9 +86,9 @@ class EnhancementPayload(EnhancementSchema):
 
     @model_validator(mode="after")
     def distinct_tracks(self) -> EnhancementPayload:
-        if len({track.trackId for track in self.tracks}) != 2:
+        if len({track.trackId for track in self.tracks}) != len(self.tracks):
             raise ValueError("track IDs must be distinct")
-        if [track.fieldName for track in self.tracks] != ["audio:1", "audio:2"]:
+        if [track.fieldName for track in self.tracks] != list(AUDIO_FIELDS[:len(self.tracks)]):
             raise ValueError("audio fields must follow the declared track order")
         return self
 
@@ -106,7 +111,7 @@ class EnhancementTrackMetadata(TrackIdentity):
 class EnhancementResult(EnhancementSchema):
     model: Literal["zipenhancer-webgpu-2026-10-09-r1"]
     modelSha256: Sha256
-    tracks: list[EnhancementTrackMetadata] = Field(min_length=2, max_length=2)
+    tracks: list[EnhancementTrackMetadata] = Field(min_length=1, max_length=MAX_TRACKS)
 
     def validate_request(self, payload: EnhancementPayload) -> None:
         # modelSha256 is the worker's own build identity; the computation contract is the model id.
@@ -121,12 +126,14 @@ class EnhancementResult(EnhancementSchema):
 class EnhancementProgress(EnhancementSchema):
     phase: Literal["loading-model", "enhancing", "encoding"]
     trackId: Identifier
-    trackIndex: int = Field(ge=0, le=1)
-    trackCount: Literal[2]
+    trackIndex: int = Field(ge=0, lt=MAX_TRACKS)
+    trackCount: int = Field(ge=1, le=MAX_TRACKS)
     completedChunks: int = Field(ge=0)
     totalChunks: int = Field(ge=0)
 
     def validate_update(self, payload: EnhancementPayload, previous: EnhancementProgress | None) -> None:
+        if self.trackCount != len(payload.tracks) or self.trackIndex >= self.trackCount:
+            raise ValueError("progress must count the leased tracks")
         track = payload.tracks[self.trackIndex]
         maximum = math.ceil(track.frameCount / track.sampleRate / 3) + 2
         if self.trackId != track.trackId or not self.completedChunks <= self.totalChunks <= maximum:
@@ -157,11 +164,21 @@ class EnhancementProgress(EnhancementSchema):
 Schema = TypeVar("Schema", bound=BaseModel)
 
 
+def _declared_audio_fields(parsed: BaseModel) -> set[str]:
+    """The audio parts a parsed request or completion declares: one per track, in order."""
+    if isinstance(parsed, EnhancementPayload):
+        return {track.fieldName for track in parsed.tracks}
+    result = getattr(parsed, "result", None)
+    if isinstance(result, EnhancementResult):
+        return set(AUDIO_FIELDS[:len(result.tracks)])
+    raise TypeError(f"{type(parsed).__name__} declares no enhancement audio tracks")
+
+
 def parse_multipart(form: FormData, schema: type[Schema]) -> tuple[Schema, dict[str, UploadFile]]:
     payloads: list[str] = []
     files: dict[str, UploadFile] = {}
     for key, value in form.multi_items():
-        if isinstance(value, UploadFile) and key in ("audio:1", "audio:2") and key not in files:
+        if isinstance(value, UploadFile) and key in AUDIO_FIELDS and key not in files:
             files[key] = value
         elif key == "payload" and isinstance(value, str):
             payloads.append(value)
@@ -169,18 +186,19 @@ def parse_multipart(form: FormData, schema: type[Schema]) -> tuple[Schema, dict[
             raise HTTPException(422, "unexpected or duplicate multipart field")
     if len(payloads) != 1 or len(payloads[0].encode("utf-8")) > PAYLOAD_BYTES:
         raise HTTPException(422, "exactly one bounded JSON payload is required")
-    if set(files) != {"audio:1", "audio:2"}:
-        raise HTTPException(422, "exactly two audio parts are required")
     try:
-        return schema.model_validate_json(payloads[0]), files
+        parsed = schema.model_validate_json(payloads[0])
     except ValidationError as exc:
         raise HTTPException(422, "invalid enhancement payload") from exc
+    if set(files) != _declared_audio_fields(parsed):
+        raise HTTPException(422, "exactly one audio part per declared track is required")
+    return parsed, files
 
 
 async def read_multipart(request: Request) -> FormData:
     # Starlette closes partial spools for MultiPartException, but not for an ASGI
     # body limit, disconnect or task cancellation. Close every partial spool here.
-    parser = MultiPartParser(request.headers, request.stream(), max_files=2, max_fields=1)
+    parser = MultiPartParser(request.headers, request.stream(), max_files=MAX_TRACKS, max_fields=1)
     try:
         return await parser.parse()
     except BaseException as exc:

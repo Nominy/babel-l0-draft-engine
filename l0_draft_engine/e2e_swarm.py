@@ -29,8 +29,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from starlette.datastructures import UploadFile
 
 from .http_common import check_content_length, copy_wav_upload, parse_request_id
-from .schemas import (DraftOptions, DraftPayload, DraftResponse, DraftRow, TrackSpec,
-                      TranscriptionResponse, TranscriptionTrack)
+from .schemas import (LANE_FIELD_RE, MAX_SPEAKER_LANES, DraftOptions, DraftPayload, DraftResponse, DraftRow,
+                      TrackSpec, TranscriptionResponse, TranscriptionTrack)
 
 OPERATIONS = frozenset(("e2e-transcribe", "e2e-draft"))
 # Client discovery keeps its protocol: top-level fields describe timing; ``operations`` reports each operation.
@@ -162,20 +162,39 @@ def serves(worker: E2EModel | LegacyE2EModel | None, operation: str, model: E2EM
 def _distinct_originals(tracks: list[TrackSpec]) -> None:
     if (len({t.lane for t in tracks}) != len(tracks)
             or len({t.fieldName for t in tracks}) != len(tracks)
-            or any(t.fieldName not in ("audio:1", "audio:2") for t in tracks)):
+            or any(not LANE_FIELD_RE.fullmatch(t.fieldName) for t in tracks)):
         raise ValueError("shared E2E requires distinct original lanes and audio fields")
+
+
+# The learned segmentation head reads one peer lane; 3+ lanes need the client's explicit peer rule
+# (Gold "3+ speaker drafts"): "silent" times each lane with no peer, "loudest" with the per-frame loudest other lane.
+PAIR_LANES = 2
+MultiPeer = Literal["silent", "loudest"]
+
+
+def multi_peer_required(lanes: int) -> str:
+    return (f"This task has {lanes} speakers. Gold’s timestamp model works with at most {PAIR_LANES} speakers per task "
+            "while “3+ speaker drafts” is off in Gold settings.")
+
+
+def _pair_lanes_carry_no_peer_rule(model):
+    """One or two lanes never carry a peer rule, so their requests, leases and cache keys stay as before."""
+    if model.tracks is not None and len(model.tracks) <= PAIR_LANES:
+        model.multiPeer = None
+    return model
 
 
 class E2EUpload(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     taskId: str = Field(min_length=1, max_length=256)
-    tracks: list[TrackSpec] = Field(min_length=1, max_length=2)
+    tracks: list[TrackSpec] = Field(min_length=1, max_length=MAX_SPEAKER_LANES)
+    multiPeer: MultiPeer | None = None
 
     @model_validator(mode="after")
     def identity(self):
         DraftPayload.valid_task_id(self.taskId)
         _distinct_originals(self.tracks)
-        return self
+        return _pair_lanes_carry_no_peer_rule(self)
 
 
 class E2EDraftBody(BaseModel):
@@ -183,15 +202,16 @@ class E2EDraftBody(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     taskId: str = Field(min_length=1, max_length=256)
     text: Literal["llm"] | None = None
-    tracks: list[TrackSpec] | None = Field(default=None, min_length=1, max_length=2)
+    tracks: list[TrackSpec] | None = Field(default=None, min_length=1, max_length=MAX_SPEAKER_LANES)
     options: DraftOptions | None = None
+    multiPeer: MultiPeer | None = None
 
     @model_validator(mode="after")
     def identity(self):
         DraftPayload.valid_task_id(self.taskId)
         if self.tracks is not None:
             _distinct_originals(self.tracks)
-        return self
+        return _pair_lanes_carry_no_peer_rule(self)
 
 
 class E2ETrackSpec(TrackSpec):
@@ -201,7 +221,7 @@ class E2ETrackSpec(TrackSpec):
 
 class E2EPayload(E2EUpload):
     e2eModel: ReleaseModel
-    tracks: list[E2ETrackSpec] = Field(min_length=1, max_length=2)
+    tracks: list[E2ETrackSpec] = Field(min_length=1, max_length=MAX_SPEAKER_LANES)
     timing: dict | None = None
     # A draft lease carries either Original audio or this task's earlier LLM row text (render only).
     draftText: dict | None = None
@@ -213,7 +233,7 @@ class E2ETrack(TranscriptionTrack):
 
 
 class E2ETiming(TranscriptionResponse):
-    tracks: list[E2ETrack] = Field(min_length=1, max_length=2)
+    tracks: list[E2ETrack] = Field(min_length=1, max_length=MAX_SPEAKER_LANES)
 
 
 class E2EDraft(DraftResponse):
@@ -245,11 +265,13 @@ class E2ETaskBody(BaseModel):
     taskId: str = Field(min_length=1, max_length=256)
 
 
-def input_identity(task_id: str, tracks: list[E2ETrackSpec], model: E2EModel | LegacyE2EModel) -> str:
-    """The timing input identity: task, declared Original audio and model (the serialization earlier deployments
-    used, so their cached timings stay valid)."""
-    return hashlib.sha256(E2EPayload(taskId=task_id, tracks=tracks, e2eModel=model)
-                          .model_dump_json(exclude={"draftText"}).encode()).hexdigest()
+def input_identity(task_id: str, tracks: list[E2ETrackSpec], model: E2EModel | LegacyE2EModel,
+                   multi_peer: str | None = None) -> str:
+    """The timing input identity: task, declared Original audio, model and, for 3+ lanes, the peer rule (one or two
+    lanes serialize as earlier deployments did, so their cached timings stay valid)."""
+    payload = E2EPayload(taskId=task_id, tracks=tracks, e2eModel=model, multiPeer=multi_peer)
+    exclude = {"draftText"} if payload.multiPeer else {"draftText", "multiPeer"}
+    return hashlib.sha256(payload.model_dump_json(exclude=exclude).encode()).hexdigest()
 
 
 def bind_to_timing(timed: list[E2ETrackSpec], uploaded: list[E2ETrackSpec],
@@ -380,7 +402,8 @@ def validate_result(job, value: dict) -> E2ETiming | E2EDraftResult:
                        decode_config=model.decoderSha256 if isinstance(model, LegacyE2EModel) else None)
         # Preserve declared Original identities for subsequent donor drafting, never the owner's bearer.
         result.accessToken = None
-        result.models = {**result.models, "swarmInput": [track.model_dump() for track in job.payload.tracks]}
+        result.models = {**result.models, "swarmInput": [track.model_dump() for track in job.payload.tracks],
+                         **({"swarmMultiPeer": job.payload.multiPeer} if job.payload.multiPeer else {})}
         return result
     result = E2EDraftResult.model_validate(value)
     draft_text = result.draftText
@@ -498,7 +521,8 @@ def mount_routes(service, state, settings, transport):
             try:
                 async with asyncio.timeout(remaining):
                     payload = {"taskId": job.payload.taskId, "tracks": [
-                        {"lane": track.lane, "fieldName": track.fieldName} for track in job.payload.tracks]}
+                        {"lane": track.lane, "fieldName": track.fieldName} for track in job.payload.tracks],
+                        **({"multiPeer": job.payload.multiPeer} if job.payload.multiPeer else {})}
                     with ExitStack() as streams:
                         response = await transport.post(f"{base}/v1/e2e/transcribe", files=job.upload_files(streams),
                             data={"payload": json.dumps(payload)}, headers=headers(job.payload.e2eModel, token, job.request_id),
@@ -507,6 +531,11 @@ def mount_routes(service, state, settings, transport):
                     result = validate_result(job, response.json())
                     state.record_backend_success(job, base, time.perf_counter() - started)
                     return result
+                refusal = response.json() if response.status_code == 422 else None
+                if isinstance(refusal, dict) and isinstance(refusal.get("detail"), str):
+                    # The release's runtime refused this input (e.g. more speakers than its timing model reads); every
+                    # backend and donor of the release would, so the owner gets that reason instead of another attempt.
+                    raise HTTPException(422, refusal["detail"])
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 continue
             except (httpx.TransportError, TimeoutError) as exc:
@@ -561,6 +590,8 @@ def mount_routes(service, state, settings, transport):
                 raise HTTPException(422, "invalid shared E2E upload") from exc
             if not body.tracks:
                 raise HTTPException(422, "Original audio requires its declared tracks")
+            if len(body.tracks) > PAIR_LANES and body.multiPeer is None:
+                raise HTTPException(422, multi_peer_required(len(body.tracks)))
             fields = [key for key, _ in form.multi_items() if key != "payload"]
             if len(fields) != len(body.tracks) or set(fields) != {track.fieldName for track in body.tracks}:
                 raise HTTPException(422, "exactly the declared Original audio fields are required")
@@ -649,12 +680,14 @@ def mount_routes(service, state, settings, transport):
                     raise HTTPException(422, "invalid shared E2E draft request") from exc
                 if uploaded is not None:
                     uploaded, paths = bind_to_timing(tracks, uploaded, paths)
-                identity = input_identity(body.taskId, tracks, model)
+                # The draft encodes (and is cached) under the peer rule its timing used.
+                multi_peer = timing.models.get("swarmMultiPeer")
+                identity = input_identity(body.taskId, tracks, model, multi_peer)
                 draft_text = None if uploaded is not None else draft_text_cache.get(body.taskId, token, identity)
                 if uploaded is None and draft_text is None:
                     raise E2EError(428, ORIGINAL_AUDIO_REQUIRED,
                                    "Send this task's Original audio to generate its LLM row text.")
-                payload = E2EPayload(taskId=body.taskId, tracks=uploaded or tracks, e2eModel=model,
+                payload = E2EPayload(taskId=body.taskId, tracks=uploaded or tracks, e2eModel=model, multiPeer=multi_peer,
                                      timing=timing.model_dump(exclude={"accessToken"}),
                                      draftText=draft_text.model_dump(exclude={"accessToken"}) if draft_text else None,
                                      options=body.options)
@@ -678,8 +711,8 @@ def mount_routes(service, state, settings, transport):
         try:
             with tempfile.TemporaryDirectory(prefix="babel-shared-e2e-") as directory:
                 upload, tracks, paths = await receive_originals(request, Path(directory), E2EUpload)
-                payload = E2EPayload(taskId=upload.taskId, tracks=tracks, e2eModel=model)
-                identity = input_identity(upload.taskId, tracks, model)
+                payload = E2EPayload(taskId=upload.taskId, tracks=tracks, e2eModel=model, multiPeer=upload.multiPeer)
+                identity = input_identity(upload.taskId, tracks, model, upload.multiPeer)
                 cached = cache.get(payload.taskId, token, identity)
                 if cached is not None and cached.models.get("release") == model.release:
                     return cached.model_dump(exclude_none=True)

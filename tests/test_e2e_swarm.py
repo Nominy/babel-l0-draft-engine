@@ -5,10 +5,11 @@ import json
 import struct
 
 import httpx
+from pydantic import ValidationError
 import pytest
 
 from l0_draft_engine.coordinator import CoordinatorSettings, create_app
-from l0_draft_engine.e2e_swarm import E2EModel, E2ETrackSpec, LegacyE2EModel, LlmTextDecoder, input_identity
+from l0_draft_engine.e2e_swarm import E2EModel, E2ETrackSpec, E2EUpload, LegacyE2EModel, LlmTextDecoder, input_identity
 from l0_draft_engine.inference_release import RELEASE_ID, RELEASE_HEADERS
 
 LLM = LlmTextDecoder(textDecoderSha256="7" * 64, graphSha256="8" * 64, externalDataSha256="9" * 64,
@@ -46,7 +47,7 @@ def wav(sample=b"\x00\x10"):
 
 
 # Each lane's own Original audio, and lane -> multipart field declarations.
-AUDIO = {"speaker": wav(), "peer": wav(b"\x00\x20")}
+AUDIO = {"speaker": wav(), "peer": wav(b"\x00\x20"), "third": wav(b"\x00\x30")}
 SPEAKER = (("speaker", "audio:1"),)
 BOTH = (("speaker", "audio:1"), ("peer", "audio:2"))
 REORDERED = (("peer", "audio:1"), ("speaker", "audio:2"))
@@ -149,10 +150,10 @@ def originals(task, lanes, **body):
             "files": {field: (f"{lane}.wav", AUDIO[lane], "audio/wav") for lane, field in lanes}}
 
 
-async def upload(client, task="task", token=OWNER, release=MODEL.release, lanes=SPEAKER):
+async def upload(client, task="task", token=OWNER, release=MODEL.release, lanes=SPEAKER, **body):
     return await client.post("/v1/e2e/transcribe",
         headers={**HEADERS, "Authorization": f"Bearer {token}", "X-Babel-E2E-Release": release},
-        **originals(task, lanes))
+        **originals(task, lanes, **body))
 
 
 def draft(client, **body):
@@ -265,6 +266,60 @@ async def test_contract_C_RELEASE_1_timing_cached_under_an_older_release_is_reti
             assert lease["payload"]["e2eModel"]["release"] == MODEL.release
             assert (await complete(client, worker, lease, timing())).status_code == 200
             assert (await request).json()["models"]["release"] == MODEL.release
+
+
+@pytest.mark.anyio
+async def test_three_speaker_original_lanes_are_leased_and_timed_under_their_own_fields_and_peer_rule(tmp_path):
+    """Lanes 1..N travel as audio:1 … audio:N in request order, each with its own audio, and time as N tracks under
+    the client's peer rule; without one, 3+ lanes are refused with the actionable message."""
+    three = (("speaker", "audio:1"), ("peer", "audio:2"), ("third", "audio:3"))
+    async with environment(tmp_path) as (app, client):
+        worker = await register(client)
+        for body in ({}, {"multiPeer": "nearest"}):
+            refused = await upload(client, lanes=three, **body)
+            assert refused.status_code == 422
+        assert refused.status_code == 422 and not app.state.coordinator.jobs
+        assert (await upload(client, lanes=three)).json()["detail"].startswith("This task has 3 speakers.")
+        async with pending(upload(client, lanes=three, multiPeer="loudest")) as request:
+            lease = await next_lease(client, worker)
+            assert lease["payload"]["multiPeer"] == "loudest"
+            assert leased_lanes(lease) == list(three)
+            assert await leased_audio(client, lease) == [AUDIO["speaker"], AUDIO["peer"], AUDIO["third"]]
+            result = with_peer(timing())
+            third = copy.deepcopy(result["tracks"][1])
+            third.update(lane="third", pcmSha256="d" * 64)
+            third["segments"][0]["id"] = "third-row"
+            for token in third["tokens"]:
+                token["id"] = token["id"].replace("peer:", "third:")
+            result["tracks"].append(third)
+            assert (await complete(client, worker, lease, result)).status_code == 200
+            response = await request
+            assert response.status_code == 200, response.text
+            assert [track["lane"] for track in response.json()["tracks"]] == ["speaker", "peer", "third"]
+            assert response.json()["models"]["swarmMultiPeer"] == "loudest"
+
+
+def test_peer_rule_keys_only_three_or_more_lanes():
+    """One or two lanes drop any peer rule (their cache keys stay as before); 3+ lanes are keyed by it."""
+    def specs(count):
+        return [E2ETrackSpec(lane=f"lane-{index}", fieldName=f"audio:{index}", sourceSha256="a" * 64, bytes=100)
+                for index in range(1, count + 1)]
+    for count in (1, 2):
+        assert input_identity("task", specs(count), MODEL, "loudest") == input_identity("task", specs(count), MODEL)
+        assert E2EUpload.model_validate({"taskId": "task", "tracks": [{"lane": "a", "fieldName": "audio:1"}],
+                                         "multiPeer": "silent"}).multiPeer is None
+    keys = {mode: input_identity("task", specs(3), MODEL, mode) for mode in ("silent", "loudest")}
+    assert len(set(keys.values())) == 2
+
+
+def test_original_uploads_declare_one_to_eight_lanes_with_audio_fields():
+    def body(fields):
+        return {"taskId": "task", "tracks": [{"lane": f"lane-{index}", "fieldName": field}
+                                             for index, field in enumerate(fields)]}
+    assert len(E2EUpload.model_validate(body([f"audio:{index}" for index in range(1, 9)])).tracks) == 8
+    for fields in ([f"audio:{index}" for index in range(1, 10)], ["audio:1", "audio:9"], ["audio:0"], ["audio:1", "audio:1"]):
+        with pytest.raises(ValidationError):
+            E2EUpload.model_validate(body(fields))
 
 
 @pytest.mark.anyio
@@ -628,6 +683,28 @@ async def test_official_timing_backend_keeps_provenance_while_operations_report_
         assert report["operations"]["e2e-draft"]["ready"] is False
         await register(client)
         assert (await client.get("/v1/e2e/capabilities")).json()["operations"]["e2e-draft"]["ready"] is True
+
+
+@pytest.mark.anyio
+async def test_official_lane_limit_refusal_reaches_the_owner_unchanged_without_another_attempt(tmp_path):
+    """An official backend's 422 (more speakers than the timing model reads) is the owner's answer: no swarm retry."""
+    detail = ("This task has 3 speakers. Gold’s timestamp model works with at most 2 speakers per task, "
+              "so timestamps and Draft aren’t available for this task.")
+    uploads = []
+
+    def official(request):
+        if request.url.path.endswith("capabilities"):
+            return httpx.Response(200, json=MODEL.capability(drafting=False))
+        uploads.append(request.url.path)
+        return httpx.Response(422, json={"detail": detail})
+    three = (("speaker", "audio:1"), ("peer", "audio:2"), ("third", "audio:3"))
+    async with environment(tmp_path, official) as (app, client):
+        worker = await register(client)
+        response = await upload(client, lanes=three, multiPeer="silent")
+        assert (response.status_code, response.json()) == (422, {"detail": detail})
+        assert uploads == ["/v1/e2e/transcribe"]
+        assert (await client.post("/v1/workers/lease", json=worker, headers=RELEASE_HEADERS)).status_code == 204
+        assert not app.state.coordinator.jobs
 
 
 @pytest.mark.anyio

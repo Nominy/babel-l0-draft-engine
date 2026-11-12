@@ -10,6 +10,10 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, m
 
 
 SAFE_NAME_RE = re.compile(r"^[\w.:-]+$", re.UNICODE)
+# Speaker lanes a task may carry (Babel's native editor sorts 3+ participant recordings into lanes); their
+# multipart fields are audio:1 … audio:N.
+MAX_SPEAKER_LANES = 8
+LANE_FIELD_RE = re.compile(r"^audio:[1-8]$")
 
 
 class TrackSpec(BaseModel):
@@ -75,7 +79,7 @@ class DraftPayload(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     taskId: str = Field(min_length=1, max_length=256)
-    tracks: list[TrackSpec] = Field(min_length=2, max_length=2)
+    tracks: list[TrackSpec] = Field(min_length=1, max_length=MAX_SPEAKER_LANES)
     options: DraftOptions | None = None
 
     @field_validator("taskId")
@@ -89,9 +93,9 @@ class DraftPayload(BaseModel):
     def unique_tracks(self) -> "DraftPayload":
         lanes = [track.lane for track in self.tracks]
         fields = [track.fieldName for track in self.tracks]
-        if len(set(lanes)) != 2:
+        if len(set(lanes)) != len(lanes):
             raise ValueError("track lanes must be unique")
-        if len(set(fields)) != 2:
+        if len(set(fields)) != len(fields):
             raise ValueError("track fieldName values must be unique")
         preserved = self.options.preserveRows if self.options is not None else None
         if preserved is not None:
@@ -198,7 +202,7 @@ class TranscriptionResponse(BaseModel):
 
     taskId: str
     accessToken: str | None = None
-    tracks: list[TranscriptionTrack] = Field(min_length=2, max_length=2)
+    tracks: list[TranscriptionTrack] = Field(min_length=1, max_length=MAX_SPEAKER_LANES)
     summary: dict[str, object]
     models: dict[str, object]
 

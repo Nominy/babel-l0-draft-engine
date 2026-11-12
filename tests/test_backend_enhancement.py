@@ -43,12 +43,12 @@ ORIGINALS = (wav(4096), wav(-4096))
 OUTPUTS = (wav(2048), wav(-2048))
 
 
-def payload():
+def payload(originals=ORIGINALS):
     return {"taskId": "recording/pair", "model": dict(MODEL), "tracks": [
         {"trackId": f"track-{index}", "speakerKey": f"speaker-{index}", "trackLabel": f"Speaker {index}",
          "fieldName": f"audio:{index}", "sourceSha256": hashlib.sha256(source).hexdigest(),
          "sampleRate": 16000, "frameCount": 160}
-        for index, source in enumerate(ORIGINALS, 1)
+        for index, source in enumerate(originals, 1)
     ]}
 
 
@@ -113,13 +113,13 @@ async def test_backend_requires_proxy_and_release_headers_before_upload(backend)
     assert list(temporary.iterdir()) == []
 
 
-def binary_rpc_fixture(captured, *, fault=None):
+def binary_rpc_fixture(captured, *, fault=None, enhanced=OUTPUTS):
     def rpc(operation, *, on_progress, payload, paths, outputs):
         assert operation == "enhance"
         captured.extend(Path(value) for value in [*paths.values(), *outputs.values()])
         tracks = []
-        for index, (source, audio) in enumerate(zip(payload["tracks"], OUTPUTS, strict=True)):
-            progress = {"trackId": source["trackId"], "trackIndex": index, "trackCount": 2,
+        for index, (source, audio) in enumerate(zip(payload["tracks"], enhanced, strict=True)):
+            progress = {"trackId": source["trackId"], "trackIndex": index, "trackCount": len(payload["tracks"]),
                         "completedChunks": 1, "totalChunks": 1, "phase": "encoding"}
             on_progress(progress)
             Path(outputs[source["fieldName"]]).write_bytes(audio)
@@ -161,6 +161,48 @@ async def test_binary_result_is_validated_streamed_and_removed_with_real_progres
         assert queue.json()["progress"] == {"trackId": "track-2", "trackIndex": 1, "trackCount": 2,
                                              "phase": "encoding", "completedChunks": 1, "totalChunks": 1}
     assert captured and all(not path.exists() for path in captured)
+    assert list(temporary.iterdir()) == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("lanes", [1, 3, 8])
+async def test_every_declared_lane_round_trips_in_declared_order(backend, monkeypatch, lanes):
+    app, engine, temporary = backend
+    originals = tuple(wav(1000 * index) for index in range(1, lanes + 1))
+    enhanced = tuple(wav(-500 * index) for index in range(1, lanes + 1))
+    captured = []
+    monkeypatch.setattr(engine, "_call", binary_rpc_fixture(captured, enhanced=enhanced))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://backend") as client:
+        response = await client.post("/v1/enhance", headers=HEADERS, files=parts(payload(originals), originals))
+        assert response.status_code == 200, response.text
+        message = BytesParser(policy=policy.default).parsebytes(
+            f"Content-Type: {response.headers['content-type']}\r\n\r\n".encode() + response.content)
+        fields = {part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
+                  for part in message.iter_parts()}
+        names = [f"audio:{index}" for index in range(1, lanes + 1)]
+        assert list(fields) == ["result", *names]
+        assert tuple(fields[name] for name in names) == enhanced
+        assert [track["trackId"] for track in json.loads(fields["result"])["tracks"]] == [
+            f"track-{index}" for index in range(1, lanes + 1)]
+        queue = await client.get("/v1/queue/enhancement-test", headers=RELEASE_HEADERS)
+        assert queue.json()["progress"] == {"trackId": f"track-{lanes}", "trackIndex": lanes - 1, "trackCount": lanes,
+                                             "phase": "encoding", "completedChunks": 1, "totalChunks": 1}
+    assert captured and all(not path.exists() for path in captured)
+    assert list(temporary.iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_more_than_eight_lanes_or_undeclared_audio_parts_never_reach_rpc(backend, monkeypatch):
+    app, engine, temporary = backend
+    calls = []
+    monkeypatch.setattr(engine, "_call", lambda *args, **kwargs: calls.append(args))
+    nine = tuple(wav(100 * index) for index in range(1, 10))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://backend") as client:
+        for upload in (parts(payload(nine), nine), parts(payload(nine), nine[:8]),
+                       parts(payload(nine[:3]), nine[:4]), parts(payload(nine[:3]), nine[:2])):
+            response = await client.post("/v1/enhance", headers=HEADERS, files=upload)
+            assert response.status_code in {400, 422}, response.text
+    assert not calls
     assert list(temporary.iterdir()) == []
 
 

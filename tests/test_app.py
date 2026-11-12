@@ -133,10 +133,7 @@ class FakeEngine(DraftEngine):
 
 
 def payload(tracks: int = 2) -> str:
-    values = [
-        {"lane": "speaker-1", "fieldName": "audio:1"},
-        {"lane": "speaker-2", "fieldName": "audio:2"},
-    ][:tracks]
+    values = [{"lane": f"speaker-{index}", "fieldName": f"audio:{index}"} for index in range(1, tracks + 1)]
     return json.dumps({"taskId": "task-1", "tracks": values})
 
 
@@ -275,20 +272,27 @@ async def test_transcribe_uses_multipart_contract_and_cleans_temp_files() -> Non
 
 
 @pytest.mark.anyio
-async def test_transcribe_rejects_any_count_other_than_two_tracks() -> None:
+async def test_transcribe_rejects_more_than_eight_lanes_or_undeclared_audio() -> None:
     settings = Settings()
     engine = FakeEngine()
     app = create_app(settings, engine)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
     ) as client:
-        response = await client.post(
+        nine = await client.post(
             "/v1/transcribe",
-            data={"payload": payload(1)},
-            files={"audio:1": ("only.wav", wav_bytes(), "audio/wav")},
+            data={"payload": payload(9)},
+            files={f"audio:{index}": (f"{index}.wav", wav_bytes(), "audio/wav") for index in range(1, 10)},
             headers=PROXY_HEADERS,
         )
-    assert response.status_code == 422
+        missing = await client.post(
+            "/v1/transcribe",
+            data={"payload": payload(3)},
+            files={f"audio:{index}": (f"{index}.wav", wav_bytes(), "audio/wav") for index in range(1, 3)},
+            headers=PROXY_HEADERS,
+        )
+    assert nine.status_code == 422
+    assert missing.status_code == 422
     assert engine.transcribe_calls == 0
 
 

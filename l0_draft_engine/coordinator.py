@@ -798,7 +798,7 @@ async def _receive_official_enhancement(
     maximum = sum(44 + track.frameCount * 2 for track in payload.tracks) + PAYLOAD_BYTES
     declared = response.headers.get("content-length")
     if declared is not None and (not declared.isdigit() or int(declared) > maximum):
-        raise ValueError("official enhancement response exceeds the pair size")
+        raise ValueError("official enhancement response exceeds the lanes' size")
     stream = response.aiter_bytes(CHUNK_BYTES).__aiter__()
     received = 0
 
@@ -812,7 +812,7 @@ async def _receive_official_enhancement(
             return {"type": "http.request", "body": b"", "more_body": False}
         received += len(chunk)
         if received > maximum:
-            raise ValueError("official enhancement response exceeds the pair size")
+            raise ValueError("official enhancement response exceeds the lanes' size")
         return {"type": "http.request", "body": chunk, "more_body": True}
 
     incoming = Request({"type": "http", "method": "POST", "path": "/",
@@ -821,7 +821,7 @@ async def _receive_official_enhancement(
     try:
         items = list(form.multi_items())
         fields = dict(items)
-        if len(items) != 3 or set(fields) != {"result", "audio:1", "audio:2"}:
+        if len(items) != len(payload.tracks) + 1 or set(fields) != {"result", *(track.fieldName for track in payload.tracks)}:
             raise ValueError("official enhancement returned unexpected or duplicate fields")
         text = fields["result"]
         if not isinstance(text, str) or len(text.encode("utf-8")) > PAYLOAD_BYTES:
@@ -1204,7 +1204,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                 503, "No matching WebGPU volunteer completed enhancement in time. Originals are unchanged; try again later.",
             ) from exc
         if not isinstance(result, EnhancementResult):
-            raise HTTPException(503, "The WebGPU volunteer could not enhance this pair. Originals are unchanged.")
+            raise HTTPException(503, "The WebGPU volunteer could not enhance these lanes. Originals are unchanged.")
         return result
 
     @service.post("/v1/enhance")

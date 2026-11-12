@@ -108,7 +108,7 @@ async def read_form(request: Request) -> FormData:
 
 
 def parse_draft_form(form: FormData) -> tuple[DraftPayload, str, dict[str, UploadFile]]:
-    """Return the validated payload, its raw JSON, and exactly the two declared audio uploads."""
+    """Return the validated payload, its raw JSON, and exactly the declared audio uploads."""
     raw_payloads: list[str] = []
     files: dict[str, UploadFile] = {}
     for key, value in form.multi_items():
@@ -127,8 +127,8 @@ def parse_draft_form(form: FormData) -> tuple[DraftPayload, str, dict[str, Uploa
     except (ValidationError, json.JSONDecodeError) as exc:
         detail = exc.errors(include_context=False) if isinstance(exc, ValidationError) else "payload must be valid JSON"
         raise HTTPException(422, detail) from exc
-    if len(files) != 2 or set(files) != {track.fieldName for track in payload.tracks}:
-        raise HTTPException(422, "multipart request must contain exactly the two declared audio fields")
+    if len(files) != len(payload.tracks) or set(files) != {track.fieldName for track in payload.tracks}:
+        raise HTTPException(422, "multipart request must contain exactly the declared audio fields")
     return payload, raw_payloads[0], files
 
 
