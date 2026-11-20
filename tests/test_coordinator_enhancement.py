@@ -899,3 +899,277 @@ async def test_contract_C_WORKERS_1_worker_registry_is_bounded_and_prunes_idle_w
         assert full.headers["Retry-After"]
         await asyncio.sleep(0.1)
         await register(client)
+
+
+async def until(condition, timeout: float = 3) -> None:
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+async def idle(client, worker) -> None:
+    """A poll that finds nothing; it also marks the volunteer as at hand."""
+    assert (await client.post("/v1/workers/lease", json=worker, headers=RELEASE_HEADERS)).status_code == 204
+
+
+async def report_error(client, worker, leased) -> None:
+    assert (await client.post(f"/v1/jobs/{leased['jobId']}/complete", json={
+        **worker, "leaseToken": leased["leaseToken"], "error": "GPU device\nlost",
+    })).status_code == 200
+
+
+async def fail_then_complete(app, client, failing, healthy) -> httpx.Response:
+    """One denoise request that ``failing`` errors on while ``healthy`` is busy with another one, as in
+    production: the coordinator hands work to the measured-faster volunteer whenever it is idle."""
+    state = app.state.coordinator
+    _, other, other_job = await admitted(app, client)
+    _, pending, job = await admitted(app, client)
+    busy = await lease(client, healthy)
+    assert busy["jobId"] == other_job.job_id
+    leased = await lease(client, failing)
+    assert leased["jobId"] == job.job_id
+    await report_error(client, failing, leased)
+    await until(lambda: job.job_id in state.waiting)
+    assert (await complete(client, healthy, busy, payload())).status_code == 200
+    assert (await other).status_code == 200
+    taken_over = await lease(client, healthy)
+    assert taken_over["jobId"] == job.job_id
+    assert (await complete(client, healthy, taken_over, payload())).status_code == 200
+    return await pending
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["error", "bad-result"])
+async def test_contract_C_VOLUNTEER_1_failed_volunteer_hands_the_denoise_job_to_another_volunteer(tmp_path, failure):
+    """contract C-VOLUNTEER-1: a volunteer's error or bad result moves the denoise job to another volunteer at hand."""
+    async with environment(tmp_path) as (app, client):
+        failing, healthy = await register(client), await register(client)
+        request_id, pending, job = await admitted(app, client)
+        first = await lease(client, failing)
+        await idle(client, healthy)
+        if failure == "error":
+            await report_error(client, failing, first)
+        else:
+            metadata = result(payload())
+            metadata["tracks"][0]["wavSha256"] = "0" * 64
+            assert (await complete(client, failing, first, payload(), metadata=metadata)).status_code == 422
+        await until(lambda: job.job_id in app.state.coordinator.waiting)
+        status = (await client.get(f"/v1/queue/{request_id}", headers=owner_headers(request_id))).json()
+        assert status["status"] == "queued" and status["position"] == 1
+        await idle(client, failing)  # never offered the job it failed
+        second = await lease(client, healthy)
+        assert second["jobId"] == job.job_id and second["leaseToken"] != first["leaseToken"]
+        assert (await complete(client, failing, first, payload())).status_code == 403, "the lost lease cannot complete"
+        assert (await complete(client, healthy, second, payload())).status_code == 200
+        response = await pending
+        assert response.status_code == 200
+        assert set(multipart_result(response)) == {"result", "audio:1", "audio:2"}
+        assert_clean(app, job)
+
+
+@pytest.mark.anyio
+async def test_contract_C_VOLUNTEER_1_a_denoise_request_tries_three_volunteers_and_blames_none_when_all_fail(tmp_path):
+    """contract C-VOLUNTEER-1: at most three volunteers per request; C-VOLUNTEER-3: a job nobody completes bans nobody."""
+    async with environment(tmp_path) as (app, client):
+        workers = [await register(client, client_id=str(uuid.UUID(int=index))) for index in range(1, 5)]
+        _, pending, job = await admitted(app, client)
+        for attempt, worker in enumerate(workers[:3]):
+            leased = await lease(client, worker)
+            for other in workers[attempt + 1:]:
+                await idle(client, other)
+            await report_error(client, worker, leased)
+            if attempt < 2:
+                await until(lambda: job.job_id in app.state.coordinator.waiting)
+        response = await pending
+        assert response.status_code == 503 and "Originals are unchanged" in response.text
+        await idle(client, workers[3])
+        assert not app.state.coordinator.standings
+        assert_clean(app, job)
+
+
+@pytest.mark.anyio
+async def test_contract_C_VOLUNTEER_1_denoise_job_waits_past_the_queue_limit_for_a_busy_volunteer(tmp_path):
+    """contract C-VOLUNTEER-1: a queued denoise job waits for a volunteer that is busy with other work."""
+    async with environment(tmp_path, queue_seconds=0.05, enhance_queue_seconds=5) as (app, client):
+        worker = await register(client)
+        _, first, first_job = await admitted(app, client)
+        _, second, second_job = await admitted(app, client)
+        busy = await lease(client, worker)
+        assert busy["jobId"] == first_job.job_id
+        await asyncio.sleep(0.3)
+        assert not second.done(), "still queued behind the busy volunteer after queue_seconds"
+        assert (await complete(client, worker, busy, payload())).status_code == 200
+        assert (await first).status_code == 200
+        queued = await lease(client, worker)
+        assert queued["jobId"] == second_job.job_id
+        assert (await complete(client, worker, queued, payload())).status_code == 200
+        assert (await second).status_code == 200
+        assert_clean(app, second_job)
+
+
+@pytest.mark.anyio
+async def test_contract_C_VOLUNTEER_2_silent_volunteer_loses_the_lease_to_another_volunteer(tmp_path):
+    """contract C-VOLUNTEER-2: a denoise lease with no volunteer contact for the silence limit is re-queued."""
+    async with environment(tmp_path, lease_silence_seconds=0.3) as (app, client):
+        silent, healthy = await register(client), await register(client)
+        _, pending, job = await admitted(app, client)
+        first = await lease(client, silent)
+        started = time.monotonic()
+        while (response := await client.post("/v1/workers/lease", json=healthy)).status_code == 204:
+            assert time.monotonic() - started < 3
+            await asyncio.sleep(0.02)
+        assert time.monotonic() - started >= 0.25, "not before the silence limit"
+        second = response.json()
+        assert second["jobId"] == job.job_id
+        assert (await complete(client, silent, first, payload())).status_code == 403
+        assert (await complete(client, healthy, second, payload())).status_code == 200
+        assert (await pending).status_code == 200
+        assert_clean(app, job)
+
+
+@pytest.mark.anyio
+async def test_contract_C_VOLUNTEER_2_volunteer_that_keeps_reporting_keeps_the_lease(tmp_path):
+    """contract C-VOLUNTEER-2: progress reports and audio downloads are contact; a working volunteer is not cut off."""
+    async with environment(tmp_path, lease_silence_seconds=0.3) as (app, client):
+        worker, healthy = await register(client), await register(client)
+        _, pending, job = await admitted(app, client)
+        leased = await lease(client, worker)
+        progress = {"phase": "loading-model", "trackId": "track-1", "trackIndex": 0,
+                    "trackCount": 2, "completedChunks": 0, "totalChunks": 0}
+        for round_index in range(8):
+            await asyncio.sleep(0.1)
+            await idle(client, healthy)
+            if round_index % 2:
+                assert (await client.get(leased["audio"][0]["url"], headers={
+                    "Authorization": f"Bearer {leased['leaseToken']}"})).status_code == 200
+            else:
+                assert (await client.post(f"/v1/jobs/{job.job_id}/progress", json={
+                    **worker, "leaseToken": leased["leaseToken"], "progress": progress})).status_code == 200
+        assert (await complete(client, worker, leased, payload())).status_code == 200
+        assert (await pending).status_code == 200
+        assert not job.failures
+        assert_clean(app, job)
+
+
+@pytest.mark.anyio
+async def test_contract_C_VOLUNTEER_2_stalled_upload_is_cut_and_cannot_fail_the_next_volunteer(tmp_path, monkeypatch):
+    """contract C-VOLUNTEER-2: an upload that stops moving is silence; cutting it leaves the next lease intact."""
+    async with environment(tmp_path, lease_silence_seconds=0.3) as (app, client):
+        stalling, healthy = await register(client), await register(client)
+        _, pending, job = await admitted(app, client)
+        first = await lease(client, stalling)
+        stalled = asyncio.Event()
+        copy = coordinator_module.copy_enhancement_audio
+
+        async def copy_once_stalled(upload, path, identity, **kwargs):
+            await copy(upload, path, identity, **kwargs)
+            if not stalled.is_set():
+                stalled.set()
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(coordinator_module, "copy_enhancement_audio", copy_once_stalled)
+        uploading = asyncio.create_task(complete(client, stalling, first, payload()))
+        await asyncio.wait_for(stalled.wait(), timeout=3)
+        await idle(client, healthy)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(uploading, timeout=3)
+        await until(lambda: job.job_id in app.state.coordinator.waiting)
+        second = await lease(client, healthy)
+        await asyncio.sleep(0.05)  # the cut upload has unwound by now
+        assert not job.result.done(), "the cut upload must not fail the new lease"
+        assert (await complete(client, healthy, second, payload())).status_code == 200
+        response = await pending
+        assert response.status_code == 200 and multipart_result(response)["audio:1"] == wav()
+        assert_clean(app, job)
+
+
+@pytest.mark.anyio
+async def test_contract_C_VOLUNTEER_3_two_failures_others_complete_ban_the_client_from_denoising(tmp_path):
+    """contract C-VOLUNTEER-3: two failures in a row on jobs another volunteer completes stop denoise leases,
+    across re-registration, doubling on a repeat; one completed job clears the record."""
+    async with environment(tmp_path, ban_seconds=30) as (app, client):
+        state = app.state.coordinator
+        failing = await register(client, client_id=CLIENT_ID)
+        healthy = await register(client, client_id=OTHER_CLIENT_ID)
+        key = f"client:{CLIENT_ID}"
+        assert (await fail_then_complete(app, client, failing, healthy)).status_code == 200
+        assert state.standings[key].strikes == 1 and not state.banned(state.workers[failing["workerId"]])
+        assert (await fail_then_complete(app, client, failing, healthy)).status_code == 200
+        assert 25 < state.standings[key].banned_until - time.monotonic() <= 30
+
+        _, pending, job = await admitted(app, client)
+        await idle(client, failing)
+        again = await register(client, client_id=CLIENT_ID)
+        await idle(client, again)  # the ban follows the client instance into a new registration
+        leased = await lease(client, healthy)
+        assert (await complete(client, healthy, leased, payload())).status_code == 200
+        assert (await pending).status_code == 200
+
+        state.standings[key].banned_until = time.monotonic() - 1  # the ban ran out
+        assert (await fail_then_complete(app, client, again, healthy)).status_code == 200
+        assert 55 < state.standings[key].banned_until - time.monotonic() <= 60, "a repeat doubles the ban"
+
+        state.standings[key].banned_until = time.monotonic() - 1
+        _, pending, job = await admitted(app, client)
+        state.workers[healthy["workerId"]].last_poll = None  # not just polled: the probation job goes to ``again``
+        leased = await lease(client, again)
+        assert (await complete(client, again, leased, payload())).status_code == 200
+        assert (await pending).status_code == 200
+        assert key not in state.standings, "one completed job clears the record"
+        assert_clean(app, job)
+
+
+@pytest.mark.anyio
+async def test_contract_C_VOLUNTEER_3_ban_follows_the_public_address_and_never_a_proxy_address(tmp_path):
+    """contract C-VOLUNTEER-3: a ban follows the volunteer's public address; loopback/private ones identify nobody."""
+    async with environment(tmp_path, ban_seconds=30) as (app, client):
+        state = app.state.coordinator
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("8.8.8.8", 1)),
+                                     base_url="http://coordinator") as remote:
+            failing = await register(remote)
+            healthy = await register(client)
+            assert state.workers[failing["workerId"]].identities == ("ip:8.8.8.8",)
+            assert state.workers[healthy["workerId"]].identities == ()
+            for _ in range(2):
+                assert (await fail_then_complete(app, client, failing, healthy)).status_code == 200
+            assert state.banned(state.workers[failing["workerId"]])
+            _, pending, job = await admitted(app, client)
+            await idle(remote, await register(remote))  # same address, new registration: still banned
+            leased = await lease(client, healthy)  # a volunteer behind the proxy address is not banned with it
+            assert (await complete(client, healthy, leased, payload())).status_code == 200
+            assert (await pending).status_code == 200
+            assert_clean(app, job)
+
+
+@pytest.mark.anyio
+async def test_contract_C_VOLUNTEER_4_owner_progress_never_moves_backwards_when_the_job_changes_volunteers(tmp_path):
+    """contract C-VOLUNTEER-4: the owner sees the furthest progress until the volunteer that took over passes it."""
+    async with environment(tmp_path) as (app, client):
+        failing, healthy = await register(client), await register(client)
+        request_id, pending, job = await admitted(app, client)
+
+        async def post(worker, leased, value) -> int:
+            return (await client.post(f"/v1/jobs/{job.job_id}/progress", json={
+                **worker, "leaseToken": leased["leaseToken"], "progress": value})).status_code
+
+        async def shown() -> dict:
+            return (await client.get(f"/v1/queue/{request_id}", headers=owner_headers(request_id))).json()["progress"]
+
+        loading = {"phase": "loading-model", "trackId": "track-1", "trackIndex": 0,
+                   "trackCount": 2, "completedChunks": 0, "totalChunks": 0}
+        enhanced = {**loading, "phase": "enhancing", "completedChunks": 1, "totalChunks": 1}
+        first = await lease(client, failing)
+        await idle(client, healthy)
+        assert await post(failing, first, loading) == 200 and await post(failing, first, enhanced) == 200
+        await report_error(client, failing, first)
+        await until(lambda: job.job_id in app.state.coordinator.waiting)
+        assert await shown() == enhanced
+        second = await lease(client, healthy)
+        assert await post(healthy, second, loading) == 200, "the new volunteer starts its own chain"
+        assert await shown() == enhanced, "the owner's view does not move backwards"
+        encoding = {**enhanced, "phase": "encoding"}
+        assert await post(healthy, second, enhanced) == 200 and await post(healthy, second, encoding) == 200
+        assert await shown() == encoding
+        assert (await complete(client, healthy, second, payload())).status_code == 200
+        assert (await pending).status_code == 200
+        assert_clean(app, job)

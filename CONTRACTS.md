@@ -97,3 +97,33 @@ Guarded by:
 - `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_1_wrong_backend_result_build_is_still_rejected`
 - `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_1_changed_source_graph_is_rejected_before_inference`
 
+## C-VOLUNTEER-1 — A failing volunteer does not fail a denoise request another volunteer can complete
+When a volunteer reports an error or uploads a result that does not match the request, the denoise request moves to another volunteer that is at hand (busy with other work, or polled within ten seconds), at most three volunteers per request; the volunteer that failed is not offered that request again and its lost lease cannot complete it. A queued denoise request waits `COORDINATOR_ENHANCE_QUEUE_SECONDS` (default 60) instead of `COORDINATOR_QUEUE_SECONDS` while such a volunteer is at hand. With no other volunteer at hand the owner gets 503 at once, as before.
+Why: 2026-11-20 — one volunteer failed all 15 denoise jobs it leased in three days; every one became a 503 for the owner while a working volunteer was seconds away.
+Guarded by:
+- `tests/test_coordinator_enhancement.py` — `test_contract_C_VOLUNTEER_1_failed_volunteer_hands_the_denoise_job_to_another_volunteer`
+- `tests/test_coordinator_enhancement.py` — `test_contract_C_VOLUNTEER_1_a_denoise_request_tries_three_volunteers_and_blames_none_when_all_fail`
+- `tests/test_coordinator_enhancement.py` — `test_contract_C_VOLUNTEER_1_denoise_job_waits_past_the_queue_limit_for_a_busy_volunteer`
+
+## C-VOLUNTEER-2 — A silent volunteer loses its denoise lease
+A denoise lease with no volunteer request and no moving audio transfer for `COORDINATOR_LEASE_SILENCE_SECONDS` (default 60) goes back to the queue under C-VOLUNTEER-1; a stalled download or upload is cut, and nothing the cut volunteer still sends can complete or fail the next lease. Progress reports, audio downloads and result uploads that keep moving are contact.
+Why: 2026-11-20 — a volunteer that vanished mid-job held the lease for the full 480 s; the owner waited 8 minutes for a 503. Across 1,052 completed volunteer jobs the longest silence of a working volunteer was 28 s.
+Guarded by:
+- `tests/test_coordinator_enhancement.py` — `test_contract_C_VOLUNTEER_2_silent_volunteer_loses_the_lease_to_another_volunteer`
+- `tests/test_coordinator_enhancement.py` — `test_contract_C_VOLUNTEER_2_volunteer_that_keeps_reporting_keeps_the_lease`
+- `tests/test_coordinator_enhancement.py` — `test_contract_C_VOLUNTEER_2_stalled_upload_is_cut_and_cannot_fail_the_next_volunteer`
+
+## C-VOLUNTEER-3 — Repeat offenders stop getting denoise jobs
+A volunteer that fails two denoise jobs in a row which another volunteer then completes gets no denoise leases for `COORDINATOR_BAN_SECONDS` (default 1800), doubled on each repeat up to 24 hours. The ban follows its client instance and its public address across re-registration; a loopback or private address identifies nobody. One completed denoise job clears the record. A job no volunteer completes blames nobody, so a recording that fails everywhere cannot ban the swarm. Bans are in memory and end with the coordinator process.
+Why: 2026-11-20 — the same failing volunteer was handed every denoise job the working one was too busy to take.
+Guarded by:
+- `tests/test_coordinator_enhancement.py` — `test_contract_C_VOLUNTEER_3_two_failures_others_complete_ban_the_client_from_denoising`
+- `tests/test_coordinator_enhancement.py` — `test_contract_C_VOLUNTEER_3_ban_follows_the_public_address_and_never_a_proxy_address`
+- `tests/test_coordinator_enhancement.py` — `test_contract_C_VOLUNTEER_1_a_denoise_request_tries_three_volunteers_and_blames_none_when_all_fail`
+
+## C-VOLUNTEER-4 — Owner progress never moves backwards when a job changes volunteers
+After a denoise job moves to another volunteer, the owner's queue status keeps the furthest progress reported so far until the new volunteer passes it.
+Why: published Gold clients abort a denoise request whose progress regresses, so a visible restart would turn a rescued job into a client error.
+Guarded by:
+- `tests/test_coordinator_enhancement.py` — `test_contract_C_VOLUNTEER_4_owner_progress_never_moves_backwards_when_the_job_changes_volunteers`
+
