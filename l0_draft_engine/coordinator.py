@@ -66,6 +66,8 @@ ACCESS_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
 RECENT_WORKER_POLL_SECONDS = 3.0
 # Idle volunteers poll every 3 s; one silent for this long is not counted on to take a queued denoise job.
 VOLUNTEER_AT_HAND_SECONDS = 10.0
+# How often a denoise job waiting past queue_seconds checks that such a volunteer is still there.
+QUEUE_RECHECK_SECONDS = 5.0
 # One denoise request tries at most this many volunteers.
 ENHANCE_ATTEMPTS = 3
 # A volunteer is banned from denoising at this many failures in a row on work another volunteer completed.
@@ -482,13 +484,10 @@ class Worker:
     last_poll: float | None = None
     throughput: dict[str, float] = field(default_factory=dict)
     e2e_model: E2EModel | LegacyE2EModel | None = None
-    # The volunteer's public address as the proxy reports it; None when it is not a public one.
-    ip: str | None = None
-
-    @property
-    def identities(self) -> tuple[str, ...]:
-        """What a denoise ban follows across re-registration: the client instance and its public address."""
-        return tuple(f"{kind}:{value}" for kind, value in (("client", self.client_id), ("ip", self.ip)) if value)
+    # What a denoise record follows across re-registration: the public address the proxy reports; where
+    # there is none (the address is the proxy's own) the client instance, else this registration alone.
+    # A client id by itself is no proof: every volunteer sees the ids of the owners it works for.
+    identity: str = field(default_factory=lambda: f"worker:{uuid.uuid4()}")
 
     def accepts(self, job: Job) -> bool:
         return job.operation in self.operations and (
@@ -505,10 +504,10 @@ class Worker:
 
 @dataclass(frozen=True)
 class Failure:
-    """A volunteer that failed a lease of a job."""
+    """A volunteer that failed a lease of a job, and when (monotonic)."""
     worker_id: str
-    client_id: str | None
-    identities: tuple[str, ...]
+    identity: str
+    at: float
 
 
 @dataclass
@@ -517,6 +516,8 @@ class Standing:
     strikes: int = 0
     bans: int = 0
     banned_until: float = 0.0
+    # Monotonic time of its last completed denoise job; failures before it no longer count.
+    succeeded: float = float("-inf")
     updated: float = 0.0
 
 
@@ -632,9 +633,10 @@ class Coordinator:
             if expiry > now and len(self.completed) <= 1024:
                 break
             self.completed.popitem(last=False)
-        for key, standing in tuple(self.standings.items()):
+        for identity, standing in tuple(self.standings.items()):
+            # Bounded memory: a record untouched for a day after any ban ended is forgotten.
             if now - max(standing.updated, standing.banned_until) > BAN_MAX_SECONDS:
-                del self.standings[key]
+                del self.standings[identity]
 
     def idle_capacity(self, job: Job | None = None) -> bool:
         self.prune()
@@ -650,8 +652,8 @@ class Coordinator:
         return idle > waiting
 
     def banned(self, worker: Worker) -> bool:
-        now = time.monotonic()
-        return any(key in self.standings and self.standings[key].banned_until > now for key in worker.identities)
+        standing = self.standings.get(worker.identity)
+        return standing is not None and standing.banned_until > time.monotonic()
 
     def eligible(self, worker_id: str, worker: Worker, job: Job) -> bool:
         """Whether this volunteer may lease the job: capable of it and, for denoising, neither banned
@@ -659,8 +661,7 @@ class Coordinator:
         if not worker.accepts(job):
             return False
         return job.operation != "enhance" or not (self.banned(worker) or any(
-            failure.worker_id == worker_id or (worker.client_id and failure.client_id == worker.client_id)
-            for failure in job.failures
+            failure.worker_id == worker_id or failure.identity == worker.identity for failure in job.failures
         ))
 
     def volunteer_at_hand(self, job: Job) -> bool:
@@ -701,8 +702,9 @@ class Coordinator:
         if worker is not None and job.lease_started is not None:
             self.record_throughput(worker.throughput, job, time.perf_counter() - job.lease_started)
         if worker is not None and job.operation == "enhance":
-            for key in worker.identities:
-                self.standings.pop(key, None)  # one completed denoise job clears a volunteer's record
+            # One completed denoise job clears a volunteer's record; its earlier failures stop counting.
+            now = time.monotonic()
+            self.standings[worker.identity] = Standing(succeeded=now, updated=now)
         self.release(job)
         if not job.result.done():
             job.result.set_result(result)
@@ -769,20 +771,25 @@ class Coordinator:
         return None
 
     async def until_leased(self, job: Job, deadline: float) -> None:
-        """Wait for a volunteer to lease the job: queue_seconds, then up to enhance_queue_seconds while a
-        volunteer that may take it is at hand (busy with other work, or between polls)."""
+        """Wait for a volunteer to lease the job: queue_seconds, then up to enhance_queue_seconds for as
+        long as a volunteer that may take it is at hand (busy with other work, or between polls)."""
         queued = time.monotonic()
-        for limit in sorted({self.settings.queue_seconds, self.settings.enhance_queue_seconds}):
-            if job.leased.is_set():
-                return
+        while not job.leased.is_set():
+            waited = time.monotonic() - queued
+            if waited < self.settings.queue_seconds:
+                pause = self.settings.queue_seconds - waited
+            elif waited < self.settings.enhance_queue_seconds and self.volunteer_at_hand(job):
+                pause = min(self.settings.enhance_queue_seconds - waited, QUEUE_RECHECK_SECONDS)
+            else:
+                raise asyncio.TimeoutError
+            if _remaining(deadline) <= 0:
+                raise asyncio.TimeoutError
             try:
-                await asyncio.wait_for(job.leased.wait(),
-                                       timeout=max(0.0, min(queued + limit - time.monotonic(), _remaining(deadline))))
-                return
+                # asyncio.timeout, not wait_for: on Python 3.11 wait_for can swallow the owner's cancellation.
+                async with asyncio.timeout(min(pause, _remaining(deadline))):
+                    await job.leased.wait()
             except asyncio.TimeoutError:
-                if not self.volunteer_at_hand(job):
-                    break
-        raise asyncio.TimeoutError
+                pass
 
     async def until_settled(self, job: Job, deadline: float) -> object:
         """The lessee's result, or None once it failed or stayed silent for lease_silence_seconds;
@@ -794,35 +801,34 @@ class Coordinator:
                 raise asyncio.TimeoutError
             quiet = (job.lease_seen or now) + self.settings.lease_silence_seconds - now
             if quiet <= 0:
-                transfer = job.io_task
-                if self.fault(job, job.lease_token, f"silent for {self.settings.lease_silence_seconds:g} s") \
-                        and transfer is not None:
-                    # A stalled download or upload must not keep the audio from the next volunteer.
-                    transfer.cancel()
+                self.fault(job, job.lease_token, f"silent for {self.settings.lease_silence_seconds:g} s")
                 break
             try:
-                await asyncio.wait_for(asyncio.shield(job.result), timeout=min(limit, quiet))
+                async with asyncio.timeout(min(limit, quiet)):
+                    await asyncio.shield(job.result)
             except asyncio.TimeoutError:
                 pass
         return job.result.result() if job.result.done() else None
 
     def blame(self, job: Job) -> None:
         """Another volunteer completed the job, so its earlier failures were the volunteers' fault, not the
-        job's: each failed identity takes a strike, and BAN_STRIKES in a row ban it from denoising for
-        ban_seconds, doubled on each repeat until one of its jobs succeeds."""
+        job's: each identity that failed it since its own last completed job takes one strike, and
+        BAN_STRIKES in a row ban it from denoising for ban_seconds, doubled on each repeat until one of
+        its jobs succeeds."""
         now = time.monotonic()
-        for failure in job.failures:
-            for key in failure.identities:
-                standing = self.standings.setdefault(key, Standing())
-                standing.strikes += 1
-                standing.updated = now
-                if standing.strikes >= BAN_STRIKES:
-                    standing.strikes = BAN_STRIKES - 1
-                    standing.bans += 1
-                    seconds = min(self.settings.ban_seconds * 2 ** (standing.bans - 1), BAN_MAX_SECONDS)
-                    standing.banned_until = now + seconds
-                    log.warning("denoise volunteer %s banned for %.0f s: it keeps failing jobs other volunteers complete",
-                                key, seconds)
+        for identity, failed in {failure.identity: failure.at for failure in job.failures}.items():
+            standing = self.standings.setdefault(identity, Standing())
+            if failed <= standing.succeeded:
+                continue  # it completed a job since, or it is the volunteer that completed this one
+            standing.strikes += 1
+            standing.updated = now
+            if standing.strikes >= BAN_STRIKES:
+                standing.strikes = BAN_STRIKES - 1
+                standing.bans += 1
+                seconds = min(self.settings.ban_seconds * 2 ** (standing.bans - 1), BAN_MAX_SECONDS)
+                standing.banned_until = now + seconds
+                log.warning("denoise volunteer %s banned for %.0f s: it keeps failing jobs other volunteers complete",
+                            identity, seconds)
 
     def release(self, job: Job) -> None:
         worker = self.workers.get(job.worker_id or "")
@@ -840,18 +846,27 @@ class Coordinator:
             job.result.set_result(None)
         job.leased.set()  # Wake queued enhancement on cancellation/failure too.
 
+    def holds(self, job: Job, lease_token: str | None) -> bool:
+        """Whether ``lease_token`` is still the job's lease."""
+        return (job.lease_token is not None and lease_token is not None
+                and secrets.compare_digest(job.lease_token, lease_token))
+
     def fault(self, job: Job, lease_token: str | None, reason: str) -> bool:
         """The lessee failed this lease (error, bad result or silence): record who and why, then fail the
         attempt. False, and nothing changes, when ``lease_token`` is no longer the job's lease."""
-        if job.lease_token is None or lease_token is None or not secrets.compare_digest(job.lease_token, lease_token):
+        if not self.holds(job, lease_token):
             return False
         worker_id = job.worker_id or ""
         worker = self.workers.get(worker_id)
-        identities = worker.identities if worker is not None else ()
-        job.failures.append(Failure(worker_id, worker.client_id if worker is not None else None, identities))
-        log.warning("volunteer %s failed %s job %s: %s", " ".join(identities) or worker_id, job.operation,
-                    job.job_id, " ".join(reason.split())[:300])
+        identity = worker.identity if worker is not None else f"worker:{worker_id}"
+        job.failures.append(Failure(worker_id, identity, time.monotonic()))
+        log.warning("volunteer %s failed %s job %s: %s", identity, job.operation, job.job_id,
+                    " ".join(reason[:1000].split())[:300])
+        transfer = job.io_task
         self.fail(job)
+        if transfer is not None and transfer is not asyncio.current_task():
+            # Its download or upload, moving or stalled, must not keep the audio from the next volunteer.
+            transfer.cancel()
         return True
 
     def finish(self, job: Job, *, completed: bool) -> None:
@@ -1208,13 +1223,15 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             raise HTTPException(503, "coordinator worker registry is full", headers={"Retry-After": "5"})
         worker_id = str(uuid.uuid4())
         token = secrets.token_urlsafe(32)
+        address = _public_address(request)
         state.workers[worker_id] = Worker(
             token, time.monotonic(), operations=operations,
             enhancement_model=body.enhancementModel,
             max_lease_bytes=body.maxLeaseBytes,
             client_id=body.clientId,
             e2e_model=e2e_model,
-            ip=_public_address(request),
+            identity=(f"ip:{address}" if address else f"client:{body.clientId}" if body.clientId
+                      else f"worker:{worker_id}"),
         )
         return {"workerId": worker_id, "token": token}
 
@@ -1358,14 +1375,14 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                         body, files = parse_enhancement_multipart(form, EnhancementCompleteBody)
                         worker_job(job_id, body)
                         body.result.validate_request(job.payload)
-                        # A lease that failed earlier may have left its outputs behind: each attempt
-                        # writes its own files, and only a completed one becomes the job's result.
-                        attempt = f"-{len(job.failures)}" if job.failures else ""
+                        # Each lease writes its own files (an earlier lease, or an official attempt that
+                        # timed out while publishing, may have left some behind); only a completed
+                        # lease's files become the job's result.
                         outputs: dict[str, Path] = {}
                         for index, (track, metadata) in enumerate(zip(
                             job.payload.tracks, body.result.tracks, strict=True
                         )):
-                            path = job.paths[track.fieldName].parent / f"enhanced-{index}{attempt}.wav"
+                            path = job.paths[track.fieldName].parent / f"enhanced-{index}-{len(job.failures)}.wav"
                             await copy_enhancement_audio(
                                 files[track.fieldName], path, metadata,
                                 max_bytes=resolved.max_track_bytes,
@@ -1385,6 +1402,11 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                 except (ValueError, ValidationError) as exc:
                     state.fault(job, lease_token, "result does not match the request")
                     raise HTTPException(422, "worker result does not match the request") from exc
+                except OSError:
+                    # The coordinator's own disk, not the volunteer: this attempt fails with nobody on record.
+                    if state.holds(job, lease_token):
+                        state.fail(job)
+                    raise
                 except BaseException:
                     # Also reached when this upload is cancelled after the job moved on: a lease that is
                     # no longer the job's must not fail the next volunteer's attempt.
