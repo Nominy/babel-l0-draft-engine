@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import io
 import json
+import hashlib
+import wave
 from types import SimpleNamespace
 
 import pytest
@@ -9,8 +11,8 @@ import pytest
 from l0_draft_engine import browser_engine as module
 from l0_draft_engine.browser_engine import BrowserDraftEngine
 from l0_draft_engine.config import Settings
-from l0_draft_engine.engine import ModelUnavailableError
-from l0_draft_engine.enhancement import EnhancementModel, MODEL_ID, SOURCE_GRAPH_SHA256
+from l0_draft_engine.engine import DraftInputError, ModelUnavailableError
+from l0_draft_engine.enhancement import EnhancementModel, EnhancementPayload, MODEL_ID, SOURCE_GRAPH_SHA256
 from l0_draft_engine.inference_release import RELEASE_ID
 
 
@@ -139,3 +141,66 @@ def test_prepare_advertises_exact_preflight_capability(monkeypatch):
     assert health["ok"]
     assert health["enhancement"] == {**MODEL, "provider": "webgpu"}
     assert engine._enhancement == EnhancementModel.model_validate(MODEL)
+
+
+def prepared_enhancement_case(monkeypatch, tmp_path, result_sha=MODEL["sha256"]):
+    engine, _, stopped = rpc_engine(monkeypatch, [])
+    engine._prepared = True
+    engine._enhancement = EnhancementModel.model_validate(MODEL)
+    paths, tracks, results = {}, [], []
+    for index in (1, 2):
+        filename = tmp_path / f"lane-{index}.wav"
+        with wave.open(str(filename), "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(16000)
+            output.writeframes(b"\x01\x00" * 8)
+        digest = hashlib.sha256(filename.read_bytes()).hexdigest()
+        identity = dict(trackId=f"lane-{index}", speakerKey=str(index), trackLabel=f"Speaker {index}",
+                        sourceSha256=digest, sampleRate=16000, frameCount=8)
+        field = f"audio:{index}"
+        paths[field] = filename
+        tracks.append({**identity, "fieldName": field})
+        results.append({**identity, "mimeType": "audio/wav", "wavSha256": digest,
+                        "totalBytes": filename.stat().st_size, "chunkCount": 1})
+    payload = EnhancementPayload.model_validate({
+        "taskId": "compatible-client", "model": {**MODEL, "sha256": "3" * 64}, "tracks": tracks,
+    })
+    calls = []
+
+    def inference(operation, **values):
+        calls.append(operation)
+        return {"model": MODEL_ID, "modelSha256": result_sha, "tracks": results}
+
+    monkeypatch.setattr(engine, "_call", inference)
+    return engine, payload, paths, calls, stopped
+
+
+def test_contract_C_ENHANCE_1_client_build_fingerprint_does_not_reject_the_same_model(monkeypatch, tmp_path):
+    """contract C-ENHANCE-1: compatible client builds use the backend's prepared implementation."""
+    engine, payload, paths, calls, stopped = prepared_enhancement_case(monkeypatch, tmp_path)
+    result = engine.enhance(payload, paths, paths, lambda _: None)
+    assert result.modelSha256 == MODEL["sha256"]
+    assert payload.model.sha256 == "3" * 64
+    assert result.modelSha256 != payload.model.sha256
+    assert [track.trackId for track in result.tracks] == ["lane-1", "lane-2"]
+    assert calls == ["enhance"]
+    assert stopped == []
+
+
+def test_contract_C_ENHANCE_1_wrong_backend_result_build_is_still_rejected(monkeypatch, tmp_path):
+    """contract C-ENHANCE-1: client build tolerance never accepts an unprepared worker result."""
+    engine, payload, paths, _, stopped = prepared_enhancement_case(monkeypatch, tmp_path, "4" * 64)
+    with pytest.raises(ModelUnavailableError, match="result validation failed"):
+        engine.enhance(payload, paths, paths, lambda _: None)
+    assert stopped == [True]
+
+
+def test_contract_C_ENHANCE_1_changed_source_graph_is_rejected_before_inference(monkeypatch, tmp_path):
+    """contract C-ENHANCE-1: only the same model graph may cross client-build boundaries."""
+    engine, payload, paths, calls, stopped = prepared_enhancement_case(monkeypatch, tmp_path)
+    payload.model = payload.model.model_copy(update={"sourceGraphSha256": "4" * 64})
+    with pytest.raises(DraftInputError, match="does not match the prepared backend"):
+        engine.enhance(payload, paths, paths, lambda _: None)
+    assert calls == []
+    assert stopped == []

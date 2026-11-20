@@ -158,7 +158,8 @@ class BrowserDraftEngine:
                 outputs: dict[str, Path], on_progress) -> EnhancementResult:
         with self._lock:
             self.prepare()
-            if payload.model != self._enhancement:
+            if (self._enhancement is None or payload.model.id != self._enhancement.id
+                    or payload.model.sourceGraphSha256 != self._enhancement.sourceGraphSha256):
                 raise DraftInputError("Requested enhancement model does not match the prepared backend")
             expected = {track.fieldName for track in payload.tracks}
             if set(paths) != expected or set(outputs) != expected:
@@ -178,6 +179,8 @@ class BrowserDraftEngine:
                     paths={key: str(path.resolve()) for key, path in paths.items()},
                     outputs={key: str(path.resolve()) for key, path in outputs.items()},
                 ))
+                if result.modelSha256 != self._enhancement.sha256:
+                    raise ValueError("Backend result does not match its prepared implementation")
                 result.validate_request(payload)
                 for source, metadata in zip(payload.tracks, result.tracks, strict=True):
                     path = outputs[source.fieldName]

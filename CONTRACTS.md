@@ -88,3 +88,12 @@ An unusable `BABEL_INFERENCE_RPC_SECONDS` (nan, inf, huge, ≤0, non-numeric) is
 Why: 93e2279.
 Guarded by:
 - `tests/test_browser_engine.py` — `test_contract_C_RPC_1_rpc_rejects_unusable_timeout_before_sending`
+
+## C-ENHANCE-1 — Compatible clients use the prepared backend model
+Remote enhancement accepts a different client implementation fingerprint when model ID and source graph match. Results must identify the backend's own prepared implementation; source identity, track order, WAV digests and clocks remain validated.
+Why: Store Gold 0.4.6 was rejected with HTTP 422 by healthy older official backends solely because its build fingerprint differed.
+Guarded by:
+- `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_1_client_build_fingerprint_does_not_reject_the_same_model`
+- `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_1_wrong_backend_result_build_is_still_rejected`
+- `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_1_changed_source_graph_is_rejected_before_inference`
+
