@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import hashlib
+from pathlib import Path
 import wave
 from types import SimpleNamespace
 
@@ -14,6 +15,7 @@ from l0_draft_engine.config import Settings
 from l0_draft_engine.engine import DraftInputError, ModelUnavailableError
 from l0_draft_engine.enhancement import EnhancementModel, EnhancementPayload, MODEL_ID, SOURCE_GRAPH_SHA256
 from l0_draft_engine.inference_release import RELEASE_ID
+from l0_draft_engine.schemas import DraftPayload
 
 
 IDENTITY = "1" * 32
@@ -120,27 +122,81 @@ def test_rpc_invalid_progress_stops_before_final(monkeypatch):
     assert engine._responses.qsize() == 1
 
 
-@pytest.mark.parametrize("capability", [None, {**MODEL, "provider": "cpu"},
-                                          {**MODEL, "provider": "webgpu", "sha256": "invalid"}])
-def test_prepare_does_not_advertise_unproved_enhancement(monkeypatch, capability):
-    engine, _, stopped = rpc_engine(monkeypatch, [{"id": IDENTITY, "result": {
-        "ok": True, "release": RELEASE_ID, "provider": "webgpu", "enhancement": capability,
-    }}])
+def preflight_rpc(captured, fault=None):
+    """Binary protocol fixture for the engine's own two-lane request; it echoes, it does not infer."""
+    def rpc(operation, *, on_progress, payload, paths, outputs):
+        assert operation == "enhance"
+        assert [track["fieldName"] for track in payload["tracks"]] == ["audio:1", "audio:2"]
+        captured.extend(Path(value) for value in [*paths.values(), *outputs.values()])
+        if fault == "worker":
+            raise ModelUnavailableError("Error: No hardware WebGPU adapter")
+        tracks = []
+        for index, source in enumerate(payload["tracks"]):
+            audio = Path(paths[source["fieldName"]]).read_bytes()
+            on_progress({"trackId": source["trackId"], "trackIndex": index, "trackCount": 2,
+                         "completedChunks": 1, "totalChunks": 1, "phase": "encoding"})
+            Path(outputs[source["fieldName"]]).write_bytes(audio[:-2] if fault == "incomplete" else audio)
+            tracks.append({**{key: value for key, value in source.items() if key != "fieldName"},
+                           "mimeType": "audio/wav", "wavSha256": hashlib.sha256(audio).hexdigest(),
+                           "totalBytes": len(audio), "chunkCount": 1})
+        if fault == "order":
+            tracks.reverse()
+        return {"model": MODEL_ID, "modelSha256": "invalid" if fault == "build" else MODEL["sha256"], "tracks": tracks}
+    return rpc
+
+
+@pytest.mark.parametrize("fault", ["worker", "incomplete", "order", "build"])
+def test_prepare_does_not_advertise_unproved_enhancement(monkeypatch, fault):
+    engine, _, stopped = rpc_engine(monkeypatch, [])
+    captured = []
+    monkeypatch.setattr(engine, "_call", preflight_rpc(captured, fault))
     with pytest.raises(ModelUnavailableError):
         engine.prepare()
-    assert stopped == [True]
+    assert stopped == ([] if fault == "worker" else [True])
     assert not engine.health()["ok"]
     assert "enhancement" not in engine.health()
+    assert captured and all(not path.exists() for path in captured)
 
 
-def test_prepare_advertises_exact_preflight_capability(monkeypatch):
-    engine, _, _ = rpc_engine(monkeypatch, [{"id": IDENTITY, "result": {
-        "ok": True, "release": RELEASE_ID, "provider": "webgpu", "enhancement": {**MODEL, "provider": "webgpu"},
-    }}])
+def test_contract_C_ENHANCE_2_prepare_advertises_the_build_that_enhanced_its_generated_lanes(monkeypatch):
+    """contract C-ENHANCE-2: startup proves ZipEnhancer on two generated lanes and advertises that build."""
+    engine, _, stopped = rpc_engine(monkeypatch, [])
+    captured = []
+    monkeypatch.setattr(engine, "_call", preflight_rpc(captured))
     health = engine.prepare()
-    assert health["ok"]
+    assert health["ok"] and health["release"] == RELEASE_ID
     assert health["enhancement"] == {**MODEL, "provider": "webgpu"}
     assert engine._enhancement == EnhancementModel.model_validate(MODEL)
+    assert len(captured) == 4 and all(not path.exists() for path in captured)
+    assert stopped == []
+
+
+@pytest.mark.parametrize("manifest", [None, {"id": "local-lfm3-ctc-hint-2026-11-13-r1", "remoteReleaseId": RELEASE_ID}])
+def test_contract_C_ENHANCE_2_runtime_of_another_speech_model_refuses_timing_and_drafting_without_reaching_the_worker(
+        monkeypatch, tmp_path, manifest):
+    """contract C-ENHANCE-2: a runtime of another speech model answers timing/drafting 503, worker untouched."""
+    if manifest is not None:
+        (tmp_path / "model-release.json").write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setenv("BABEL_INFERENCE_WORKER", str(tmp_path / "worker.mjs"))
+    engine, pipe, stopped = rpc_engine(monkeypatch, [])
+    engine._prepared = True
+    for call in (lambda: engine.transcribe(None, {}), lambda: engine.draft(None)):
+        with pytest.raises(ModelUnavailableError, match="enhancement only"):
+            call()
+    assert pipe.getvalue() == ""
+    assert stopped == []
+
+
+def test_runtime_of_this_release_still_reaches_the_timing_rpc(monkeypatch, tmp_path):
+    (tmp_path / "model-release.json").write_text(json.dumps({"id": RELEASE_ID}), encoding="utf-8")
+    monkeypatch.setenv("BABEL_INFERENCE_WORKER", str(tmp_path / "worker.mjs"))
+    engine, pipe, _ = rpc_engine(monkeypatch, [{"id": IDENTITY, "error": "Error: reached the runtime"}])
+    engine._prepared = True
+    payload = DraftPayload(taskId="timing", tracks=[
+        {"lane": "speaker-1", "fieldName": "audio:1"}, {"lane": "speaker-2", "fieldName": "audio:2"}])
+    with pytest.raises(ModelUnavailableError, match="reached the runtime"):
+        engine.transcribe(payload, {"speaker-1": tmp_path / "1.wav", "speaker-2": tmp_path / "2.wav"})
+    assert json.loads(pipe.getvalue())["operation"] == "transcribe"
 
 
 def prepared_enhancement_case(monkeypatch, tmp_path, result_sha=MODEL["sha256"]):

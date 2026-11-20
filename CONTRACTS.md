@@ -97,6 +97,13 @@ Guarded by:
 - `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_1_wrong_backend_result_build_is_still_rejected`
 - `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_1_changed_source_graph_is_rejected_before_inference`
 
+## C-ENHANCE-2 — An engine proves and serves denoising without its speech model
+The official engine proves ZipEnhancer at startup by enhancing two generated lanes through the same path requests take, and advertises the build that did it; it then serves 1–8 lanes. A runtime packaged for another speech model than this release answers timing and drafting with 503 without reaching the worker, so those requests cannot take healthy denoising down.
+Why: 2026-11-20 — the current Gold runtime cannot pass the legacy speech preflight, so no engine newer than the pair-only ones could start; they answered 422 to every 1- and 3+-speaker denoise request.
+Guarded by:
+- `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_2_prepare_advertises_the_build_that_enhanced_its_generated_lanes`
+- `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_2_runtime_of_another_speech_model_refuses_timing_and_drafting_without_reaching_the_worker`
+
 ## C-VOLUNTEER-1 — A failing volunteer does not fail a denoise request another volunteer can complete
 When a volunteer reports an error or uploads a result that does not match the request, the denoise request moves to another volunteer that is at hand (busy with other work, or polled within ten seconds), at most three volunteers per request; the volunteer that failed is not offered that request again, its lost lease cannot complete it, and any download or upload it still has open is cut so the next volunteer gets the audio at once. Past `COORDINATOR_QUEUE_SECONDS`, a queued denoise request keeps waiting up to `COORDINATOR_ENHANCE_QUEUE_SECONDS` (default 60) for as long as such a volunteer is at hand; the longer wait never shortens the ordinary one. With no other volunteer at hand the owner gets 503 at once, as before.
 Why: 2026-11-20 — one volunteer failed all 15 denoise jobs it leased in three days; every one became a 503 for the owner while a working volunteer was seconds away.
