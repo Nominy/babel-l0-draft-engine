@@ -23,8 +23,8 @@ REGISTRATION = {"modelBundleSchema": "babel-browser-model-bundle-v3", "protocolV
                 "modelRelease": RELEASE_ID, "operations": ["e2e-transcribe", "e2e-draft"],
                 "e2eModel": MODEL.model_dump(), "maxLeaseBytes": 16 * 1024 * 1024}
 TIMING_REGISTRATION = {**REGISTRATION, "operations": ["e2e-transcribe"], "e2eModel": MODEL.timing().model_dump()}
-ENHANCEMENT_MODEL = {"id": "zipenhancer-webgpu-2026-10-09-r1", "sha256": "e" * 64,
-                     "sourceGraphSha256": "2f18c8f7ff10a2702d6243ce1230db9e73e6804dd6cd7b20d8e191ee06924016"}
+ENHANCEMENT_MODEL = {"id": "zipenhancer-v3-vocal-2026-12-10-r1", "sha256": "e" * 64,
+                     "sourceGraphSha256": "36118dc88e6d8f3ade68f2f5920b600f99df2fcb78664a7871c585177fcf0d1b"}
 # The v4g release of Gold < 0.4.2 donors, configured as the legacy timing-only release.
 LEGACY = LegacyE2EModel(protocol="babel-shared-e2e-webgpu-v1", release="local-e2e-tag-v4g-2026-10-27-r1",
     checkpointSha256="c" * 64, graphSha256="d" * 64, sidecarSha256="e" * 64,
