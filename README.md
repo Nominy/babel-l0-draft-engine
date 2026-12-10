@@ -43,17 +43,18 @@ files are backed up in `.runs/remote-denoise-20261106/hotfix/backup`.
 The oldest standby (8771) is patched but operator-stopped after its ASR preflight
 failed with `std::bad_alloc` under GPU memory pressure; do not count it as ready.
 
-Since 2026-11-20T14:36Z no official engine runs: denoising is served by volunteers alone, by the operator's
-decision. `D:/babel_deployments/official-inference-20261120-r4` (this engine with the Gold 0.4.11 runtime,
-1–8 lanes, no timing or drafting) served the pool on local port 8774 for ten hours and is stopped with a
-persistent `STOP`; `Babel Official GPU Reviewgen Tunnel 0.2.52` is disabled, so the coordinator's only
-backend, `COORDINATOR_BACKEND_URLS=http://127.0.0.1:28774`, refuses at once and costs requests nothing.
-To bring it back: `Enable-ScheduledTask` and `Start-ScheduledTask` for that tunnel task, then
-`node D:/babel_deployments/official-control-20261106/launch.mjs resume D:/babel_deployments/official-inference-20261120-r4 8774`
+Since 2026-12-10 the denoise pool `COORDINATOR_BACKEND_URLS=http://127.0.0.1:28774` is served again, by
+`D:/babel_deployments/official-inference-20261210-r5` on local port 8774 through the re-enabled
+`Babel Official GPU Reviewgen Tunnel 0.2.52`. r5 is r4's engine with the Gold 0.4.15 runtime: it denoises
+1–8 lanes with the vocal-guard ZipEnhancer (`zipenhancer-v3-vocal-2026-12-10-r1`) and serves no timing or
+drafting. The coordinator accepts only that model, from volunteers and from official engines; r4 (Gold 0.4.11,
+`zipenhancer-webgpu-2026-10-09-r1`) is stopped with a persistent `STOP` and no longer matches. Control:
+`node D:/babel_deployments/official-control-20261106/launch.mjs stop|resume D:/babel_deployments/official-inference-20261210-r5 8774`
 (psmux session `babel-official-8774-20261106`, receipts in its `.control-20261106/`). No scheduled task
-starts the engine, and after a worker crash or RPC timeout its `/health` stays `ok:false` until `stop` and
-`resume`. The three older deployments accept exactly two lanes and answer 422 to anything else, which the
-coordinator does not retry through the swarm; they are out of the pool and must not be put back.
+starts the engine: after a reboot it stays down until `resume`, and the coordinator falls back to volunteers.
+After a worker crash or RPC timeout its `/health` stays `ok:false` until `stop` and `resume`. The three older
+deployments accept exactly two lanes and answer 422 to anything else, which the coordinator does not retry
+through the swarm; they are out of the pool and must not be put back.
 
 Home maintenance upgraded the pinned driver to NVIDIA 615.71.09 open-kernel DKMS, preserved kernel 6.12.95 and the VPN module, and rebooted successfully. CfT 157.0.8097.0 exposes hardware `shader-f16` without a bypass. Desktop/Sunshine, the old Docker GPU service and tunnels were restored before a later host/network outage. Rollback packages, initramfs/config backups and the stopped pre-migration browser profile are retained under `/var/backups/babel-nvidia-20261011`.
 
