@@ -115,6 +115,10 @@ launchctl kickstart -k "gui/$(id -u)/com.babel.l0-draft-engine"
 
 Logs append to `.logs/engine.out.log` and `.logs/engine.err.log`. The Mac must be awake and your user logged in; this is not a pre-login system daemon and does not prevent sleep.
 
+### Reverse tunnel target
+
+`scripts/Install-MacTunnel.sh`, `scripts/Install-DurableService.ps1` and `scripts/Run-Durable.ps1` open a reverse SSH tunnel to the coordinator host. The destination is not stored in the repository: pass it as `--target user@host` / `-TunnelTarget user@host`, or set `L0_TUNNEL_TARGET`. Already-installed services keep the target they were installed with.
+
 ### MacBook backend (detached)
 
 The public Apache vhost on `ethernetservers` routes current-release requests through `babel-cdenoise-r2-coordinator.service` on loopback port 18770. Trusted engines must not be Apache hot standbys: they accept JSON timing, not the public task-ID/capability contract. `COORDINATOR_BACKEND_URLS` selects the official pool; add an endpoint only after real two-lane L0/draft and enhancement verification, not merely host or container health. Current ports and activation status are listed in the managed deployments table above.

@@ -6,7 +6,8 @@ param(
     # committed checkout, never an in-progress working tree.
     [string]$EngineRoot = "",
     [string]$EngineStartScript = "Start-Windows.ps1",
-    [string]$TunnelTarget = "user@coordinator-host",
+    # SSH destination of the reverse tunnel (user@host); defaults to $env:L0_TUNNEL_TARGET.
+    [string]$TunnelTarget = $env:L0_TUNNEL_TARGET,
     [ValidateRange(1, 65535)][int]$TunnelRemotePort = 28767,
     [ValidateRange(1, 3600)][int]$MinBackoffSeconds = 5,
     [ValidateRange(1, 3600)][int]$MaxBackoffSeconds = 60
@@ -41,6 +42,10 @@ function Write-Log {
 
     $line = "{0} [{1}] {2}" -f (Get-Date -Format "yyyy-MM-ddTHH:mm:ssK"), $Mode, $Message
     Add-Content -LiteralPath $LogPath -Value $line
+}
+
+if ($Mode -eq "tunnel" -and -not $TunnelTarget) {
+    throw "Set -TunnelTarget user@host or L0_TUNNEL_TARGET for the reverse tunnel."
 }
 
 function Get-Attempt {

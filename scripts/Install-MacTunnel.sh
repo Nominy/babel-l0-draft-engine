@@ -14,9 +14,12 @@ from pathlib import Path
 root = Path(sys.argv[1])
 parser = argparse.ArgumentParser(description="Install the Mac-to-ethernetservers reverse SSH tunnel.")
 parser.add_argument("--remove", action="store_true", help="Remove only the tunnel LaunchAgent.")
+parser.add_argument("--target", default=os.environ.get("L0_TUNNEL_TARGET"), help="SSH destination user@host (default: $L0_TUNNEL_TARGET).")
 args = parser.parse_args(sys.argv[2:])
 if sys.platform != "darwin" or os.getuid() == 0:
     parser.error("Run as your normal macOS login user, without sudo.")
+if not args.remove and not args.target:
+    parser.error("Set --target user@host or L0_TUNNEL_TARGET.")
 
 label = "com.babel.l0-draft-engine-tunnel"
 domain = f"gui/{os.getuid()}"
@@ -44,7 +47,7 @@ ssh = [
     "-o", "ServerAliveInterval=30",
     "-o", "ServerAliveCountMax=3",
     "-R", f"127.0.0.1:{remote_port}:127.0.0.1:8767",
-    "user@coordinator-host",
+    args.target,
 ]
 # Check authentication and port binding without conflicting with our own live listener.
 preflight = [ssh[0]] + (ssh[3:] if not loaded else ssh[3:-3] + [ssh[-1]]) + ["true"]
@@ -84,7 +87,7 @@ subprocess.run([launchctl, "bootstrap", domain, str(plist_path)], check=True)
 for _ in range(20):
     probe = subprocess.run(
         ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-         "user@coordinator-host", f"curl --noproxy '*' --fail --silent --max-time 2 http://127.0.0.1:{remote_port}/health"],
+         args.target, f"curl --noproxy '*' --fail --silent --max-time 2 http://127.0.0.1:{remote_port}/health"],
         capture_output=True, text=True,
     )
     if probe.returncode == 0 and '"ok":true' in probe.stdout and '"device":"mps"' in probe.stdout:

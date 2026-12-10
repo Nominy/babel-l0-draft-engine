@@ -6,7 +6,8 @@ param(
     # Pristine deployed checkout the failover serves; defaults to this repo.
     [string]$EngineRoot = "",
     [string]$EngineStartScript = "Start-Windows.ps1",
-    [string]$TunnelTarget = "user@coordinator-host",
+    # SSH destination of the reverse tunnel (user@host); defaults to $env:L0_TUNNEL_TARGET.
+    [string]$TunnelTarget = $env:L0_TUNNEL_TARGET,
     [ValidateRange(1, 65535)][int]$TunnelRemotePort = 28767,
     [switch]$Remove
 )
@@ -38,6 +39,9 @@ if ($Remove) {
     Remove-TaskIfPresent -Name $EngineTaskName
     Remove-TaskIfPresent -Name $TunnelTaskName
     return
+}
+if (-not $TunnelTarget) {
+    throw "Set -TunnelTarget user@host or L0_TUNNEL_TARGET for the reverse tunnel."
 }
 
 function Register-DurableTask {
