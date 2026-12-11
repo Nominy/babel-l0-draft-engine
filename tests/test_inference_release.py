@@ -1,8 +1,6 @@
 import pytest
-from pydantic import ValidationError
-from l0_draft_engine.inference_release import RELEASE_HEADERS, RELEASE_ID, validate_punctuated_timing
+from l0_draft_engine.inference_release import RELEASE_HEADERS, RELEASE_ID
 from l0_draft_engine.release_middleware import InferenceReleaseMiddleware
-from l0_draft_engine.schemas import TranscriptionResponse
 
 
 @pytest.mark.asyncio
@@ -36,28 +34,3 @@ async def test_current_client_and_cors_preflight_preserve_streaming():
     preflight = {**current, "method": "OPTIONS", "headers": []}
     await middleware(preflight, None, None)
     assert calls == [(current, None, None), (preflight, None, None)]
-
-
-def timing_payload(labels, release=RELEASE_ID):
-    return {"taskId": "task", "models": {"release": release}, "summary": {}, "tracks": [{
-        "lane": "speaker-1", "sampleRate": 16000, "pcmSha256": "a" * 64,
-        "tokens": [{"id": "word", "text": "да", "startSeconds": 0, "endSeconds": 1}],
-        "segments": [], "punctuationLabels": labels}, {
-        "lane": "speaker-2", "sampleRate": 16000, "pcmSha256": "b" * 64,
-        "tokens": [], "segments": [], "punctuationLabels": []}]}
-
-
-@pytest.mark.parametrize("labels", [None, [], [7], [-1], [True], [1.0]])
-def test_completed_punctuation_rejects_invalid_label_contract(labels):
-    with pytest.raises((ValueError, ValidationError)):
-        validate_punctuated_timing(TranscriptionResponse.model_validate(timing_payload(labels)))
-
-
-def test_completed_punctuation_accepts_current_contract():
-    validate_punctuated_timing(TranscriptionResponse.model_validate(timing_payload([2])))
-
-
-def test_completed_punctuation_rejects_legacy_release():
-    timing = TranscriptionResponse.model_validate(timing_payload([2], "legacy"))
-    with pytest.raises(ValueError, match="outdated"):
-        validate_punctuated_timing(timing)

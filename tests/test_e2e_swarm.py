@@ -121,20 +121,16 @@ def both_lanes_draft_result():
 
 
 @asynccontextmanager
-async def environment(tmp_path, handler=None, queue_seconds=60, **changes):
-    def unavailable(request):
-        assert request.url.path == "/v1/e2e/capabilities", "incompatible service received an upload"
-        return httpx.Response(502)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler or unavailable)) as upstream:
-        # Volunteer requests run in-process on the test's own task, and a lease that expires mid-download
-        # makes the coordinator cancel that task. Queue and lease budgets therefore sit far beyond a loaded
-        # host (a 2s lease was reached); only tests about a never-leased queue shorten queue_seconds.
-        app = create_app(CoordinatorSettings(backend_urls=("http://legacy",), e2e_backend_urls=("http://official",),
-            cache_dir=tmp_path, require_current_release=True,
-            max_track_bytes=4096, max_request_bytes=12000, queue_seconds=queue_seconds,
-            **{"e2e_model": MODEL, "lease_seconds": 60, "request_timeout_seconds": 180, **changes}), client=upstream)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
-            yield app, client
+async def environment(tmp_path, queue_seconds=60, **changes):
+    # Volunteer requests run in-process on the test's own task, and a lease that expires mid-download
+    # makes the coordinator cancel that task. Queue and lease budgets therefore sit far beyond a loaded
+    # host (a 2s lease was reached); only tests about a never-leased queue shorten queue_seconds.
+    app = create_app(CoordinatorSettings(
+        cache_dir=tmp_path, require_current_release=True,
+        max_track_bytes=4096, max_request_bytes=12000, queue_seconds=queue_seconds,
+        **{"e2e_model": MODEL, "lease_seconds": 60, "request_timeout_seconds": 180, **changes}))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
+        yield app, client
 
 
 async def register(client, body=None):
@@ -673,50 +669,13 @@ async def test_preserved_interval_renders_its_llm_words_with_balanced_markup(tmp
 
 
 @pytest.mark.anyio
-async def test_official_timing_backend_keeps_provenance_while_operations_report_swarm_drafting(tmp_path):
-    def official(request):
-        assert request.url.path.endswith("capabilities")
-        return httpx.Response(200, json={**MODEL.capability(drafting=False), "applicationSourceSha256": "c" * 64})
-    async with environment(tmp_path, official) as (_, client):
-        report = (await client.get("/v1/e2e/capabilities")).json()
-        assert report["applicationSourceSha256"] == "c" * 64
-        assert report["operations"]["e2e-draft"]["ready"] is False
-        await register(client)
-        assert (await client.get("/v1/e2e/capabilities")).json()["operations"]["e2e-draft"]["ready"] is True
-
-
-@pytest.mark.anyio
-async def test_official_lane_limit_refusal_reaches_the_owner_unchanged_without_another_attempt(tmp_path):
-    """An official backend's 422 (more speakers than the timing model reads) is the owner's answer: no swarm retry."""
-    detail = ("This task has 3 speakers. Gold’s timestamp model works with at most 2 speakers per task, "
-              "so timestamps and Draft aren’t available for this task.")
-    uploads = []
-
-    def official(request):
-        if request.url.path.endswith("capabilities"):
-            return httpx.Response(200, json=MODEL.capability(drafting=False))
-        uploads.append(request.url.path)
-        return httpx.Response(422, json={"detail": detail})
-    three = (("speaker", "audio:1"), ("peer", "audio:2"), ("third", "audio:3"))
-    async with environment(tmp_path, official) as (app, client):
-        worker = await register(client)
-        response = await upload(client, lanes=three, multiPeer="silent")
-        assert (response.status_code, response.json()) == (422, {"detail": detail})
-        assert uploads == ["/v1/e2e/transcribe"]
-        assert (await client.post("/v1/workers/lease", json=worker, headers=RELEASE_HEADERS)).status_code == 204
-        assert not app.state.coordinator.jobs
-
-
-@pytest.mark.anyio
-async def test_unavailable_official_falls_back_without_upload_to_legacy_and_keeps_owner_isolation(tmp_path):
+async def test_donor_timing_keeps_owner_isolation_and_serves_repeats_from_cache(tmp_path):
     async with environment(tmp_path) as (app, client):
-        legacy = await register(client, {key: value for key, value in REGISTRATION.items() if key not in ("operations", "e2eModel")})
         replacement = await register(client)
         async with pending(upload(client)) as request:
             lease = await next_lease(client, replacement)
             assert lease["operation"] == "e2e-transcribe"
             assert lease["payload"]["tracks"][0]["bytes"] == len(wav())
-            assert (await client.post("/v1/workers/lease", json=legacy, headers=RELEASE_HEADERS)).status_code == 204
             assert (await client.get(lease["audio"][0]["url"], headers=RELEASE_HEADERS)).status_code == 401
             audio = await client.get(lease["audio"][0]["url"], headers={**RELEASE_HEADERS, "Authorization": "Bearer " + lease["leaseToken"]})
             assert audio.content == wav()
@@ -755,89 +714,29 @@ async def test_timing_must_be_ctc_timing_not_llm_rows(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_healthy_compatible_official_wins_over_idle_donor(tmp_path):
-    calls = []
-    def official(request):
-        calls.append(request.url.path)
-        if request.url.path.endswith("capabilities"):
-            return httpx.Response(200, json=MODEL.capability(drafting=False))
-        assert request.url.path.endswith("transcribe")
-        return httpx.Response(200, json=timing())
-    async with environment(tmp_path, official) as (_, client):
-        donor = await register(client)
-        response = await upload(client)
-        assert response.status_code == 200, response.text
-        assert calls == ["/v1/e2e/capabilities", "/v1/e2e/transcribe"]
-        assert (await client.post("/v1/workers/lease", json=donor, headers=RELEASE_HEADERS)).status_code == 204
-
-
-@pytest.mark.anyio
-async def test_uncertain_official_post_is_not_replayed_on_donor(tmp_path):
-    def official(request):
-        if request.url.path.endswith("capabilities"):
-            return httpx.Response(200, json=MODEL.capability(drafting=False))
-        if request.url.path.endswith("lookup"):
-            return httpx.Response(404)
-        raise httpx.ReadTimeout("response lost after admission", request=request)
-    async with environment(tmp_path, official) as (_, client):
-        donor = await register(client)
-        response = await upload(client)
-        assert response.status_code == 503
-        assert "uncertain" in response.json()["detail"]
-        assert (await client.post("/v1/workers/lease", json=donor, headers=RELEASE_HEADERS)).status_code == 204
-
-
-@pytest.mark.anyio
 async def test_contract_C_BUSY_1_duplicate_upload_outliving_its_wait_answers_503(tmp_path):
     """contract C-BUSY-1: a duplicate upload outliving its wait on the first flight answers 503."""
-    started, release = asyncio.Event(), asyncio.Event()
-    async def official(request):
-        if request.url.path.endswith("capabilities"):
-            return httpx.Response(200, json=MODEL.capability(drafting=False))
-        if request.url.path.endswith("transcribe"):
-            started.set()
-        await release.wait()  # The admitted POST stalls, then its reconciliation lookup outlives the deadline.
-        return httpx.Response(404)
-    async with environment(tmp_path, official, queue_seconds=.1, lease_seconds=.1,
-                           request_timeout_seconds=.5) as (_, client):
+    async with environment(tmp_path, queue_seconds=.2, lease_seconds=.2, request_timeout_seconds=.5) as (_, client):
+        donor = await register(client)
         first = asyncio.create_task(upload(client))
         try:
-            await asyncio.wait_for(started.wait(), 5)
+            await next_lease(client, donor)  # the donor holds the job and never answers
             duplicate = await upload(client)
             assert duplicate.status_code == 503, duplicate.text
         finally:
-            release.set()
             assert (await first).status_code == 503
-
-
 @pytest.mark.anyio
 async def test_contract_C_BUSY_1_timing_beyond_cache_capacity_answers_503(tmp_path):
     """contract C-BUSY-1: a timing beyond the cache capacity answers 503."""
-    def official(request):
-        if request.url.path.endswith("capabilities"):
-            return httpx.Response(200, json=MODEL.capability(drafting=False))
-        return httpx.Response(200, json=timing())
-    async with environment(tmp_path, official, cache_max_bytes=64) as (_, client):
-        response = await upload(client)
-        assert response.status_code == 503, response.text
-
-
+    async with environment(tmp_path, cache_max_bytes=64) as (_, client):
+        donor = await register(client)
+        async with pending(upload(client)) as request:
+            lease = await next_lease(client, donor)
+            await complete(client, donor, lease, timing())
+            response = await request
+            assert response.status_code == 503, response.text
 @pytest.mark.anyio
 async def test_release_is_checked_before_audio_is_parsed(tmp_path):
     async with environment(tmp_path) as (_, client):
         response = await client.post("/v1/e2e/transcribe", content=b"not multipart", headers={**HEADERS, "X-Babel-E2E-Release": "old"})
         assert response.status_code == 426
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("invalid", [
-    {"privateValidation": True}, {"ready": 1},
-    {"neuralCpuFallback": 0}, {"llm": 0}, {"llm": True},
-])
-async def test_unadmitted_official_reports_never_receive_original_audio(tmp_path, invalid):
-    def official(request):
-        assert request.url.path.endswith("/capabilities"), "unadmitted host received Original audio"
-        return httpx.Response(200, json={**MODEL.capability(drafting=False), **invalid})
-    async with environment(tmp_path, official, queue_seconds=1) as (_, client):
-        assert (await client.get("/v1/e2e/capabilities")).status_code == 503
-        assert (await upload(client)).status_code == 503

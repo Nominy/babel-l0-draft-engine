@@ -1,20 +1,20 @@
-"""Lightweight public coordinator: official inference before GPU volunteer fallback.
+"""Lightweight public coordinator: GPU volunteers do all inference.
 
 Run with ``uvicorn l0_draft_engine.coordinator:app`` after installing
 ``requirements-coordinator.txt``. Keep one uvicorn process: leases and status
 are deliberately in-memory and cannot be shared between processes.
-Enhancement verifies official GPU capability before dispatch, then uses the same
-worker registry without the timing cache. Its owner capability protects status;
-temporary WAVs survive only until response completion or owner disconnection.
+Enhancement uses the same worker registry without the timing cache. Its owner
+capability protects status; temporary WAVs survive only until response
+completion or owner disconnection.
 """
 
 from __future__ import annotations
 from .release_middleware import InferenceReleaseMiddleware
 
 import asyncio
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from collections import OrderedDict, deque
-from collections.abc import Callable, Coroutine
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from functools import cached_property
 import hashlib
@@ -28,30 +28,24 @@ import re
 import secrets
 import tempfile
 import time
-from typing import Annotated, BinaryIO, Literal, TypeVar
+from typing import Annotated, Literal, TypeVar
 from urllib.parse import quote
 import uuid
 import wave
 
-import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
-from starlette.datastructures import UploadFile
 from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.types import Message, Receive, Scope, Send
 
-from .http_common import (
-    CHUNK_BYTES, BodyLimitMiddleware, check_content_length, copy_wav_upload,
-    parse_draft_form, parse_request_id, read_form, require_local_proxy,
-)
-from .schemas import DraftOptions, DraftPayload, DraftResponse, TranscriptionResponse
+from .http_common import BodyLimitMiddleware, check_content_length, require_local_proxy
 from .enhancement import (
     ClientId, EnhancementModel, EnhancementPayload, EnhancementProgress, EnhancementResponse,
-    EnhancementResult, PAYLOAD_BYTES, copy_audio as copy_enhancement_audio,
+    EnhancementResult, copy_audio as copy_enhancement_audio,
     parse_multipart as parse_enhancement_multipart, read_multipart as read_enhancement_multipart,
 )
-from .inference_release import RELEASE_ID, RELEASE, RELEASE_HEADERS, RELEASE_HEADER, validate_punctuated_timing
+from .inference_release import RELEASE_ID, RELEASE, RELEASE_HEADER
 from .e2e_swarm import (E2EModel, E2EPayload, E2EProgress, OPERATIONS as E2E_OPERATIONS, LegacyE2EModel,
                         serves as e2e_serves, validate_result as validate_e2e_result, mount_routes as mount_e2e_routes)
 
@@ -75,8 +69,6 @@ BAN_STRIKES = 2
 BAN_MAX_SECONDS = 24 * 60 * 60.0
 # uvicorn's configured logger: these lines land in the service log beside the access log.
 log = logging.getLogger("uvicorn.error")
-# Coordinator-to-trusted-backend calls; request-scoped calls add X-Babel-Request-Id.
-BACKEND_HEADERS = {**RELEASE_HEADERS, "X-Babel-Local-Engine": "1"}
 T = TypeVar("T")
 
 
@@ -94,14 +86,6 @@ def _flag_env(name: str) -> bool:
     return raw == "1"
 
 
-def _env_urls(raw: str) -> tuple[str, ...]:
-    return tuple(url.strip().rstrip("/") for url in raw.split(",") if url.strip())
-
-
-def _http_urls(urls: tuple[str, ...]) -> bool:
-    return all(httpx.URL(url).scheme in ("http", "https") and httpx.URL(url).host for url in urls)
-
-
 # Settings field -> environment variable holding a positive integer override.
 POSITIVE_ENV = {
     "max_track_bytes": "COORDINATOR_MAX_TRACK_BYTES",
@@ -114,7 +98,6 @@ POSITIVE_ENV = {
     "lease_silence_seconds": "COORDINATOR_LEASE_SILENCE_SECONDS",
     "ban_seconds": "COORDINATOR_BAN_SECONDS",
     "worker_idle_seconds": "COORDINATOR_WORKER_IDLE_SECONDS",
-    "backend_timeout_seconds": "COORDINATOR_BACKEND_TIMEOUT_SECONDS",
     "request_timeout_seconds": "COORDINATOR_REQUEST_SECONDS",
     "cache_max_bytes": "COORDINATOR_CACHE_MAX_BYTES",
     "max_workers": "COORDINATOR_MAX_WORKERS",
@@ -123,8 +106,6 @@ POSITIVE_ENV = {
 
 @dataclass(frozen=True)
 class CoordinatorSettings:
-    # Official engines tried before the swarm; empty runs swarm-only.
-    backend_urls: tuple[str, ...] = ()
     max_track_bytes: int = 240 * 1024 * 1024
     max_request_bytes: int = 500 * 1024 * 1024
     max_inflight_requests: int = 8
@@ -139,7 +120,6 @@ class CoordinatorSettings:
     ban_seconds: float = 1800.0
     worker_idle_seconds: float = 45.0
     max_workers: int = 256
-    backend_timeout_seconds: float = 900.0
     request_timeout_seconds: float = 895.0  # below the public Apache 900-second timeout
     cache_dir: Path = field(default_factory=lambda: Path.home() / ".cache" / "babel" / "timing")
     cache_max_bytes: int = 4 * 1024**3
@@ -147,48 +127,37 @@ class CoordinatorSettings:
     e2e_model: E2EModel | None = None
     # A protocol-v1 (CTC-text) release kept for timing only, for clients that negotiate it; never drafting.
     e2e_legacy_model: LegacyE2EModel | None = None
-    e2e_backend_urls: tuple[str, ...] = ()
-    e2e_remote_key: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
-        if not _http_urls(self.backend_urls):
-            raise ValueError("backend_urls must contain HTTP(S) base URLs")
         if self.max_track_bytes <= 0 or self.max_request_bytes <= 2 * self.max_track_bytes:
             raise ValueError("max_request_bytes must exceed two track limits")
         if not 1 <= self.max_inflight_requests <= 64:
             raise ValueError("max_inflight_requests must be between 1 and 64")
         if min(self.max_audio_seconds, self.queue_seconds, self.enhance_queue_seconds, self.lease_seconds,
                self.lease_silence_seconds, self.ban_seconds, self.worker_idle_seconds,
-               self.backend_timeout_seconds, self.request_timeout_seconds) <= 0:
+               self.request_timeout_seconds) <= 0:
             raise ValueError("coordinator timeouts must be positive")
         if self.queue_seconds + self.lease_seconds >= self.request_timeout_seconds:
-            raise ValueError("request timeout must leave time for official inference and swarm fallback")
+            raise ValueError("request timeout must leave time to queue and lease a volunteer")
         if not 0 < self.cache_max_bytes <= 4 * 1024**3:
             raise ValueError("cache_max_bytes must be between 1 byte and 4 GiB")
         if self.max_workers <= 0:
             raise ValueError("max_workers must be positive")
-        if not _http_urls(self.e2e_backend_urls):
-            raise ValueError("e2e_backend_urls must contain HTTP(S) base URLs")
         if self.e2e_legacy_model is not None and (
                 self.e2e_model is None or self.e2e_legacy_model.release == self.e2e_model.release):
             raise ValueError("a legacy E2E timing release needs a different current E2E release")
 
     @classmethod
     def from_env(cls) -> CoordinatorSettings:
-        urls = os.environ.get("COORDINATOR_BACKEND_URLS")
         defaults = cls()
         model_file = os.environ.get("COORDINATOR_E2E_MODEL_FILE")
         legacy_file = os.environ.get("COORDINATOR_E2E_LEGACY_MODEL_FILE")
-        key_file = os.environ.get("COORDINATOR_E2E_KEY_FILE")
         return cls(
             require_current_release=_flag_env("COORDINATOR_REQUIRE_CURRENT_RELEASE"),
-            backend_urls=_env_urls(urls) if urls is not None else defaults.backend_urls,
             **{name: _positive_env(env, int(getattr(defaults, name))) for name, env in POSITIVE_ENV.items()},
             cache_dir=Path(os.environ.get("COORDINATOR_CACHE_DIR", defaults.cache_dir)),
             e2e_model=E2EModel.model_validate_json(Path(model_file).read_text()) if model_file else None,
             e2e_legacy_model=LegacyE2EModel.model_validate_json(Path(legacy_file).read_text()) if legacy_file else None,
-            e2e_backend_urls=_env_urls(os.environ.get("COORDINATOR_E2E_BACKEND_URLS", "")),
-            e2e_remote_key=Path(key_file).read_text().strip() if key_file else "",
         )
 
 
@@ -202,7 +171,7 @@ class WorkerBodyLimitMiddleware(BodyLimitMiddleware):
         if multipart and (path == "/v1/e2e/draft" or (path.startswith("/v1/jobs/") and path.endswith("/complete"))):
             return self.max_bytes
         if (path.startswith(("/v1/workers/", "/v1/jobs/"))
-                or path in ("/v1/draft", "/v1/timing/lookup", "/v1/e2e/draft", "/v1/e2e/timing/lookup")):
+                or path in ("/v1/e2e/draft", "/v1/e2e/timing/lookup")):
             return WORKER_BODY_BYTES
         return self.max_bytes
 
@@ -227,17 +196,6 @@ def _public_address(request: Request) -> str | None:
     return str(address) if address.is_global else None
 
 
-class TaskBody(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    taskId: str = Field(min_length=1, max_length=256)
-    options: DraftOptions | None = None
-
-    @field_validator("taskId")
-    @classmethod
-    def valid_task_id(cls, value: str) -> str:
-        return DraftPayload.valid_task_id(value)
-
-
 class RegisterBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     modelBundleSchema: Literal["babel-browser-model-bundle-v3"]
@@ -246,9 +204,7 @@ class RegisterBody(BaseModel):
     clientId: ClientId | None = None
     maxLeaseBytes: int = Field(default=DEFAULT_LEASE_BYTES, ge=DEFAULT_LEASE_BYTES,
                                le=WORKER_BODY_BYTES, strict=True)
-    operations: list[Literal["transcribe", "draft", "enhance", "e2e-transcribe", "e2e-draft"]] = Field(
-        default_factory=lambda: ["transcribe", "draft"], min_length=1, max_length=5,
-    )
+    operations: list[Literal["enhance", "e2e-transcribe", "e2e-draft"]] = Field(min_length=1, max_length=3)
     enhancementModel: EnhancementModel | None = None
     e2eModel: Annotated[E2EModel | LegacyE2EModel, Field(discriminator="protocol")] | None = None
 
@@ -344,34 +300,16 @@ async def until_disconnect(request: Request, work: Coroutine[object, object, T],
         await asyncio.gather(waiting, disconnect, return_exceptions=True)
 
 
-def _timing_input_digest(payload: DraftPayload, audio_digests: tuple[str, ...]) -> str:
-    identity = {
-        "tracks": [(track.lane, digest) for track, digest in zip(payload.tracks, audio_digests, strict=True)],
-        "preprocessing": payload.options.preprocessing if payload.options is not None else None,
-    }
-    return hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-
-
-@dataclass
-class TimingFlight:
-    input_digest: str
-    result: asyncio.Future[TranscriptionResponse | None] = field(
-        default_factory=lambda: asyncio.get_running_loop().create_future())
-
-
 class TimingCache:
     """Private, on-disk LRU keyed by task ID and bearer capability digest."""
 
-    def __init__(self, directory: Path, max_bytes: int, *, response_model=TranscriptionResponse,
-                 release_id: str | None = RELEASE_ID, namespace: str = "v2",
-                 validate: Callable[[TranscriptionResponse], None] | None = None) -> None:
+    def __init__(self, directory: Path, max_bytes: int, *, response_model, release_id: str | None = RELEASE_ID,
+                 namespace: str = "v2") -> None:
         self.directory = directory
         self.max_bytes = max_bytes
         self.response_model = response_model
         self.release_id = release_id
         self.namespace = namespace
-        # Rejects records the current admission policy would not accept from a backend.
-        self.validate = validate
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         # The task-only format cannot prove lanes or preprocessing; never migrate it.
         for path in directory.glob("*.json"):
@@ -387,7 +325,7 @@ class TimingCache:
         digest = hashlib.sha256(json.dumps(key, separators=(",", ":")).encode()).hexdigest()
         return self.directory / f"{self.namespace}-{digest}.json"
 
-    def get(self, task_id: str, token: str, input_digest: str | None = None) -> TranscriptionResponse | None:
+    def get(self, task_id: str, token: str, input_digest: str | None = None):
         key = _timing_key(task_id, token)
         path = self._path(key)
         try:
@@ -408,8 +346,6 @@ class TimingCache:
                 or not re.fullmatch(r"[0-9a-f]{64}", record["inputDigest"])
             ):
                 raise ValueError("invalid timing cache record")
-            if self.validate is not None:
-                self.validate(timing)
         except (ValueError, KeyError, TypeError, ValidationError):
             path.unlink(missing_ok=True)
             return None
@@ -423,7 +359,7 @@ class TimingCache:
             return None
         return timing.model_copy(update={"accessToken": token})
 
-    def put(self, timing: TranscriptionResponse, token: str, input_digest: str) -> None:
+    def put(self, timing, token: str, input_digest: str) -> None:
         key = _timing_key(timing.taskId, token)
         data = json.dumps({
             "version": 3,
@@ -474,7 +410,7 @@ class Worker:
     token: str
     last_seen: float
     job_id: str | None = None
-    operations: tuple[str, ...] = ("transcribe", "draft")
+    operations: tuple[str, ...] = ()
     enhancement_model: EnhancementModel | None = None
     max_lease_bytes: int = DEFAULT_LEASE_BYTES
     client_id: str | None = None
@@ -521,23 +457,16 @@ class Standing:
 @dataclass
 class Job:
     request_id: str
-    operation: Literal["draft", "transcribe", "enhance", "e2e-transcribe", "e2e-draft"]
-    payload: DraftPayload | EnhancementPayload | E2EPayload
-    raw_payload: str = ""
+    operation: Literal["enhance", "e2e-transcribe", "e2e-draft"]
+    payload: EnhancementPayload | E2EPayload
     paths: dict[str, Path] = field(default_factory=dict)
-    # Upload filenames/content types; tracks without an entry use the path name and audio/wav.
-    filenames: dict[str, str] = field(default_factory=dict)
-    types: dict[str, str] = field(default_factory=dict)
-    result: asyncio.Future[DraftResponse | TranscriptionResponse | EnhancementResult | None] = field(
-        default_factory=lambda: asyncio.get_running_loop().create_future())
-    timing: TranscriptionResponse | None = None
+    result: asyncio.Future[object] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
     leased: asyncio.Event = field(default_factory=asyncio.Event)
     job_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     worker_id: str | None = None
     lease_token: str | None = None
     lease_deadline: float | None = None
     lease_started: float | None = None
-    backend_url: str | None = None
     phase: Literal["queued", "running"] = "queued"
     owner_digest: str | None = None
     progress: EnhancementProgress | E2EProgress | None = None
@@ -550,36 +479,15 @@ class Job:
     io_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     io_task: asyncio.Task | None = None
 
-    def filename(self, field_name: str) -> str:
-        return self.filenames.get(field_name, self.paths[field_name].name)
-
-    def upload_files(self, streams: ExitStack) -> dict[str, tuple[str, BinaryIO, str]]:
-        """Open every declared track for a multipart forward; ``streams`` owns the handles."""
-        return {
-            track.fieldName: (self.filename(track.fieldName),
-                              streams.enter_context(self.paths[track.fieldName].open("rb")),
-                              self.types.get(track.fieldName, "audio/wav"))
-            for track in self.payload.tracks
-        }
-
-    def draft_request(self) -> dict[str, object]:
-        options = self.payload.options
-        return {"timing": self.timing.model_dump(exclude={"accessToken"}),
-                **({"options": options.model_dump(exclude_none=True)} if options else {})}
-
     def lease_payload(self, lease_token: str) -> dict[str, object]:
         return {
             "jobId": self.job_id, "leaseToken": lease_token, "operation": self.operation,
-            "payload": (
-                {"taskId": self.payload.taskId, **self.draft_request()}
-                if self.operation == "draft" and self.timing is not None
-                else self.payload.model_dump(exclude_none=True)
-            ),
+            "payload": self.payload.model_dump(exclude_none=True),
             "audio": [
                 {"fieldName": track.fieldName,
                  "url": f"/v1/jobs/{self.job_id}/audio/{quote(track.fieldName, safe='')}"}
                 for track in self.payload.tracks
-            ] if self.operation in ("transcribe", "enhance", "e2e-transcribe")
+            ] if self.operation in ("enhance", "e2e-transcribe")
             or (self.operation == "e2e-draft" and self.paths) else [],
         }
 
@@ -593,8 +501,6 @@ class Job:
     def work_units(self) -> float:
         if self.operation == "e2e-draft":
             return float(sum(len(track["tokens"]) for track in self.payload.timing["tracks"]))
-        if self.operation == "draft":
-            return float(sum(len(track.tokens) for track in self.timing.tracks)) if self.timing else 0.0
         if self.operation == "enhance":
             return sum(track.frameCount / track.sampleRate for track in self.payload.tracks)
         seconds = 0.0
@@ -605,19 +511,14 @@ class Job:
 
 
 class Coordinator:
-    def __init__(self, settings: CoordinatorSettings, client: httpx.AsyncClient) -> None:
+    def __init__(self, settings: CoordinatorSettings) -> None:
         self.settings = settings
-        self.client = client
-        self.cache = TimingCache(settings.cache_dir, settings.cache_max_bytes,
-                                 validate=validate_punctuated_timing if settings.require_current_release else None)
-        self.timing_flights: dict[tuple[str, str], TimingFlight] = {}
         self.workers: dict[str, Worker] = {}
         self.jobs: dict[str, Job] = {}
         self.by_request_id: dict[str, Job] = {}
         self.waiting: deque[str] = deque()
         self.completed: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
         self.inflight = 0
-        self.backend_throughput: dict[str, dict[str, float]] = {}
         self.standings: dict[str, Standing] = {}
 
     def prune(self) -> None:
@@ -634,19 +535,6 @@ class Coordinator:
             # Bounded memory: a record untouched for a day after any ban ended is forgotten.
             if now - max(standing.updated, standing.banned_until) > BAN_MAX_SECONDS:
                 del self.standings[identity]
-
-    def idle_capacity(self, job: Job | None = None) -> bool:
-        self.prune()
-        idle = sum(
-            worker.job_id is None and (worker.accepts(job) if job else
-                                      bool(set(worker.operations) & {"transcribe", "draft"}))
-            for worker in self.workers.values()
-        )
-        waiting = sum(
-            queued_id in self.jobs and self.jobs[queued_id].operation != "enhance"
-            for queued_id in self.waiting
-        )
-        return idle > waiting
 
     def banned(self, worker: Worker) -> bool:
         standing = self.standings.get(worker.identity)
@@ -694,7 +582,7 @@ class Coordinator:
         previous = scores.get(job.operation)
         scores[job.operation] = rate if previous is None else 0.75 * previous + 0.25 * rate
 
-    def succeed(self, job: Job, result: DraftResponse | TranscriptionResponse | EnhancementResult) -> None:
+    def succeed(self, job: Job, result: object) -> None:
         worker = self.workers.get(job.worker_id or "")
         if worker is not None and job.lease_started is not None:
             self.record_throughput(worker.throughput, job, time.perf_counter() - job.lease_started)
@@ -705,17 +593,6 @@ class Coordinator:
         self.release(job)
         if not job.result.done():
             job.result.set_result(result)
-
-    def ordered_backends(self, operation: str, urls: tuple[str, ...]) -> list[str]:
-        return sorted(urls, key=lambda base: self.backend_throughput.get(base, {}).get(operation, 0.0),
-                      reverse=True)
-
-    def official_deadline(self, owner_deadline: float) -> float:
-        reserve = min(self.settings.queue_seconds + self.settings.lease_seconds, _remaining(owner_deadline) / 2)
-        return owner_deadline - reserve
-
-    def record_backend_success(self, job: Job, base: str, elapsed: float) -> None:
-        self.record_throughput(self.backend_throughput.setdefault(base, {}), job, elapsed)
 
     def admit(self, *, retry_after: bool = True) -> None:
         """Take one in-flight request slot; the caller must decrement ``inflight`` when done."""
@@ -733,7 +610,6 @@ class Coordinator:
         job.phase = "running"
 
     def queue_for_swarm(self, job: Job) -> None:
-        job.backend_url = None
         job.phase = "queued"
         self.waiting.append(job.job_id)
 
@@ -919,226 +795,11 @@ class Coordinator:
         return None
 
 
-def _validated_result(job: Job, value: dict[str, object], require_current_release: bool) -> DraftResponse | TranscriptionResponse:
-    if job.operation in E2E_OPERATIONS:
-        return validate_e2e_result(job, value)
-    json.dumps(value, allow_nan=False)
-    if job.operation == "draft":
-        result = DraftResponse.model_validate(value)
-        if require_current_release and result.models.get("release") != RELEASE_ID:
-            raise ValueError("draft result belongs to an outdated release")
-        result.validate_rows({track.lane for track in job.payload.tracks})
-        return result
-    result = TranscriptionResponse.model_validate(value)
-    if require_current_release:
-        validate_punctuated_timing(result)
-    if result.taskId != job.payload.taskId or [track.lane for track in result.tracks] != [
-        track.lane for track in job.payload.tracks
-    ]:
-        raise ValueError("transcription taskId and track lanes must match the request")
-    if any(
-        track.sampleRate != segment.sampleRate
-        for track in result.tracks for segment in track.segments
-    ):
-        raise ValueError("segment sample rate must match its track")
-    segment_ids = [segment.id for track in result.tracks for segment in track.segments]
-    if len(segment_ids) != len(set(segment_ids)):
-        raise ValueError("segment IDs must be unique")
-    return result
-
-
-def _retryable(status_code: int) -> bool:
-    return status_code >= 500 or status_code in (408, 429)
-
-
-async def _backend_request(
-    coordinator: Coordinator, job: Job, deadline: float
-) -> DraftResponse | TranscriptionResponse | Response:
-    """Return the first valid trusted result, else the final upstream (or synthesized) failure."""
-    last_failure: Response = JSONResponse({"detail": "trusted inference backends are unavailable"}, status_code=503)
-    backends = coordinator.ordered_backends(job.operation, coordinator.settings.backend_urls)
-    for index, base in enumerate(backends):
-        remaining = (deadline - time.monotonic()) / (len(backends) - index)
-        if remaining <= 0:
-            break
-        timeout = min(coordinator.settings.backend_timeout_seconds, remaining)
-        job.backend_url = base
-        started = time.perf_counter()
-        try:
-            with ExitStack() as streams:
-                body = ({"json": job.draft_request()} if job.operation == "draft" else
-                        {"data": {"payload": job.raw_payload}, "files": job.upload_files(streams)})
-                upstream = await asyncio.wait_for(coordinator.client.post(
-                    f"{base}/v1/{job.operation}", **body,
-                    headers={**BACKEND_HEADERS, "X-Babel-Request-Id": job.request_id},
-                    timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
-                ), timeout=timeout)
-        except (httpx.TransportError, asyncio.TimeoutError):
-            continue
-        if _retryable(upstream.status_code):
-            last_failure = Response(upstream.content, status_code=upstream.status_code,
-                                    media_type=upstream.headers.get("content-type"))
-            continue
-        if upstream.status_code == 200:
-            try:
-                result = _validated_result(job, upstream.json(), coordinator.settings.require_current_release)
-            except (ValueError, ValidationError, TypeError):
-                last_failure = JSONResponse({"detail": "trusted inference result is invalid"}, status_code=502)
-                continue
-            coordinator.record_backend_success(job, base, time.perf_counter() - started)
-            return result
-        headers = {"Retry-After": upstream.headers["retry-after"]} if "retry-after" in upstream.headers else {}
-        return Response(upstream.content, status_code=upstream.status_code,
-                        headers=headers, media_type=upstream.headers.get("content-type"))
-    return last_failure
-
-
-async def _receive_official_enhancement(
-    response: httpx.Response, job: Job, settings: CoordinatorSettings
-) -> EnhancementResult:
-    payload = job.payload
-    content_type = response.headers.get("content-type", "")
-    if not re.match(r"^multipart/form-data(?:;|$)", content_type, re.IGNORECASE):
-        raise ValueError("official enhancement did not return multipart audio")
-    maximum = sum(44 + track.frameCount * 2 for track in payload.tracks) + PAYLOAD_BYTES
-    declared = response.headers.get("content-length")
-    if declared is not None and (not declared.isdigit() or int(declared) > maximum):
-        raise ValueError("official enhancement response exceeds the lanes' size")
-    stream = response.aiter_bytes(CHUNK_BYTES).__aiter__()
-    received = 0
-
-    async def receive() -> Message:
-        nonlocal received
-        try:
-            chunk = await anext(stream)
-        except StopAsyncIteration:
-            if declared is not None and received != int(declared):
-                raise ValueError("official enhancement response length mismatch")
-            return {"type": "http.request", "body": b"", "more_body": False}
-        received += len(chunk)
-        if received > maximum:
-            raise ValueError("official enhancement response exceeds the lanes' size")
-        return {"type": "http.request", "body": chunk, "more_body": True}
-
-    incoming = Request({"type": "http", "method": "POST", "path": "/",
-                        "headers": [(b"content-type", content_type.encode("latin-1"))]}, receive)
-    form = await read_enhancement_multipart(incoming)
-    try:
-        items = list(form.multi_items())
-        fields = dict(items)
-        if len(items) != len(payload.tracks) + 1 or set(fields) != {"result", *(track.fieldName for track in payload.tracks)}:
-            raise ValueError("official enhancement returned unexpected or duplicate fields")
-        text = fields["result"]
-        if not isinstance(text, str) or len(text.encode("utf-8")) > PAYLOAD_BYTES:
-            raise ValueError("official enhancement metadata exceeds its bound")
-        report = json.loads(text)
-        if (not isinstance(report, dict)
-                or set(report) != {"ok", "provider", "taskId", "model", "modelSha256", "tracks"}
-                or report["ok"] is not True or report["provider"] != "swarm"
-                or report["taskId"] != payload.taskId):
-            raise ValueError("official enhancement returned a different owner request")
-        result = EnhancementResult.model_validate({
-            key: report[key] for key in ("model", "modelSha256", "tracks")
-        })
-        result.validate_request(payload)
-        parent = next(iter(job.paths.values())).parent
-        with tempfile.TemporaryDirectory(prefix="official-", dir=parent) as temporary:
-            paths: dict[str, Path] = {}
-            for index, (track, metadata) in enumerate(zip(payload.tracks, result.tracks, strict=True)):
-                upload = fields[track.fieldName]
-                if not isinstance(upload, UploadFile):
-                    raise ValueError("official enhancement omitted binary audio")
-                path = Path(temporary) / f"enhanced-{index}.wav"
-                await copy_enhancement_audio(
-                    upload, path, metadata, max_bytes=settings.max_track_bytes,
-                    max_seconds=settings.max_audio_seconds, output=True,
-                )
-                paths[track.fieldName] = path
-            # Publish paths only after every returned identity, digest and clock validates.
-            completed = {}
-            for index, (name, path) in enumerate(paths.items()):
-                target = parent / f"enhanced-{index}.wav"
-                path.replace(target)
-                completed[name] = target
-            job.output_paths = completed
-        return result
-    finally:
-        await form.close()
-
-
-async def _official_enhancement_request(
-    coordinator: Coordinator, job: Job, deadline: float
-) -> EnhancementResult | None:
-    backends = coordinator.ordered_backends("enhance", coordinator.settings.backend_urls)
-    for index, base in enumerate(backends):
-        now = time.monotonic()
-        remaining = min(coordinator.settings.backend_timeout_seconds,
-                        (deadline - now) / (len(backends) - index))
-        attempt_deadline = now + remaining
-        if remaining <= 0:
-            break
-        try:
-            # Older official ASR-only services are not enhancement-capable. Do not
-            # upload recordings until the exact GPU model is advertised as ready.
-            health = await asyncio.wait_for(
-                coordinator.client.get(f"{base}/health", headers=RELEASE_HEADERS, timeout=min(5.0, remaining)),
-                timeout=min(5.0, remaining),
-            )
-            if not health.is_success:
-                continue
-            report = health.json()
-            capability = report.get("enhancement") if isinstance(report, dict) else None
-            if (not isinstance(report, dict) or report.get("ok") is not True
-                    or report.get("release") != RELEASE_ID or not isinstance(capability, dict)
-                    or capability.get("provider") != "webgpu"
-                    or capability.get("id") != job.payload.model.id):
-                continue
-        except (httpx.TransportError, asyncio.TimeoutError, ValueError):
-            continue
-        remaining = attempt_deadline - time.monotonic()
-        if remaining <= 0:
-            continue
-        job.backend_url = base
-        started = time.perf_counter()
-        try:
-            async with asyncio.timeout(remaining):
-                with ExitStack() as streams:
-                    async with coordinator.client.stream(
-                        "POST", f"{base}/v1/enhance", files=job.upload_files(streams),
-                        data={"payload": job.payload.model_dump_json(exclude_none=True)},
-                        headers={**BACKEND_HEADERS, "X-Babel-Request-Id": job.request_id},
-                        timeout=httpx.Timeout(remaining, connect=min(5.0, remaining)),
-                    ) as response:
-                        if response.status_code >= 500 or response.status_code in (404, 408, 409, 426, 429):
-                            continue
-                        if response.status_code != 200:
-                            raise HTTPException(response.status_code, "Official enhancement rejected the request.")
-                        try:
-                            result = await _receive_official_enhancement(response, job, coordinator.settings)
-                        except (HTTPException, ValueError, TypeError, ValidationError):
-                            continue
-                        coordinator.record_backend_success(job, base, time.perf_counter() - started)
-                        return result
-        except (httpx.TransportError, asyncio.TimeoutError):
-            continue
-    job.backend_url = None
-    return None
-
-
-def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncClient | None = None) -> FastAPI:
+def create_app(settings: CoordinatorSettings | None = None) -> FastAPI:
     resolved = settings or CoordinatorSettings.from_env()
-    owned_client = client is None
-    transport = client or httpx.AsyncClient(trust_env=False)
-    state = Coordinator(resolved, transport)
+    state = Coordinator(resolved)
 
-    @asynccontextmanager
-    async def lifespan(_service: FastAPI):
-        try:
-            yield
-        finally:
-            if owned_client:
-                await transport.aclose()
-    service = FastAPI(title="Babel L0 Inference Coordinator", version="1.0.0", lifespan=lifespan)
+    service = FastAPI(title="Babel L0 Inference Coordinator", version="1.0.0")
     service.add_middleware(WorkerBodyLimitMiddleware, max_bytes=resolved.max_request_bytes)
     service.add_middleware(InferenceReleaseMiddleware, enforced=resolved.require_current_release)
     service.add_middleware(
@@ -1151,7 +812,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         max_age=600,
     )
     service.state.coordinator = state
-    mount_e2e_routes(service, state, resolved, transport)
+    mount_e2e_routes(service, state, resolved)
 
     @service.get("/v1/inference-release")
     async def inference_release():
@@ -1163,39 +824,12 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         state.prune()
         swarm = {"workers": len(state.workers), "jobs": len(state.jobs),
                  "queued": len(state.waiting)}
-        for base in resolved.backend_urls:
-            try:
-                upstream = await transport.get(f"{base}/health", timeout=2.0)
-                if upstream.is_success:
-                    report = upstream.json()
-                    if isinstance(report, dict) and report.get("ok") is True:
-                        if resolved.require_current_release and report.get("release") != RELEASE_ID:
-                            continue
-                        return {**report, "swarm": swarm}
-            except (httpx.TransportError, ValueError):
-                continue
-        return {"ok": state.idle_capacity(), "service": "coordinator",
-                "swarm": swarm, "backendsAvailable": False}
+        return {"ok": True, "service": "coordinator", "swarm": swarm}
 
     @service.get("/v1/queue/{request_id}")
     async def queue_status(request_id: str, request: Request) -> dict[str, object]:
         token = _access_token(request, required=False)
         status = state.status(request_id, token)
-        if status is None and request.headers.get("authorization") is not None:
-            # Private enhancement polling must not leak an unknown owner request to ASR backends.
-            raise HTTPException(404, "request ID not found")
-        job = state.by_request_id.get(request_id)
-        candidates = [(job.backend_url, 5.0)] if job is not None and job.backend_url is not None else []
-        if status is None:
-            candidates += [(base, 2.0) for base in resolved.backend_urls]
-        for base, timeout in candidates:
-            try:
-                upstream = await transport.get(f"{base}/v1/queue/{quote(request_id, safe='')}",
-                                               timeout=timeout, headers=BACKEND_HEADERS)
-                if upstream.is_success:
-                    return upstream.json()
-            except (httpx.TransportError, ValueError):
-                continue
         if status is None:
             raise HTTPException(404, "request ID not found")
         return status
@@ -1283,7 +917,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
 
     class LockedAudioResponse(FileResponse):
         def __init__(self, job: Job, lease_token: str, field_name: str) -> None:
-            super().__init__(job.paths[field_name], media_type="audio/wav", filename=job.filename(field_name),
+            super().__init__(job.paths[field_name], media_type="audio/wav", filename=job.paths[field_name].name,
                              headers={"Cache-Control": "no-store"})
             self.job, self.lease_token = job, lease_token
 
@@ -1309,9 +943,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         job = authorized_job(job_id, lease_token)
         if field_name not in job.paths:
             raise HTTPException(404, "audio field not found")
-        if job.operation in ("enhance", "e2e-transcribe", "e2e-draft"):
-            return LockedAudioResponse(job, lease_token, field_name)
-        return FileResponse(job.paths[field_name], media_type="audio/wav", filename=job.filename(field_name))
+        return LockedAudioResponse(job, lease_token, field_name)
 
     def worker_job(job_id: str, body: LeaseBody) -> Job:
         state.authenticate(body.workerId, body.token)
@@ -1372,9 +1004,8 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
                         body, files = parse_enhancement_multipart(form, EnhancementCompleteBody)
                         worker_job(job_id, body)
                         body.result.validate_request(job.payload)
-                        # Each lease writes its own files (an earlier lease, or an official attempt that
-                        # timed out while publishing, may have left some behind); only a completed
-                        # lease's files become the job's result.
+                        # Each lease writes its own files (an earlier lease may have left some behind);
+                        # only a completed lease's files become the job's result.
                         outputs: dict[str, Path] = {}
                         for index, (track, metadata) in enumerate(zip(
                             job.payload.tracks, body.result.tracks, strict=True
@@ -1423,7 +1054,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             state.fault(job, body.leaseToken, "completion without WAVs")
             raise HTTPException(422, "enhancement requires multipart WAV completion")
         try:
-            result = _validated_result(job, body.result, resolved.require_current_release)
+            result = validate_e2e_result(job, body.result)
         except (ValidationError, ValueError) as exc:
             state.fault(job, body.leaseToken, "result does not match the request")
             raise HTTPException(422, "worker result does not match the request") from exc
@@ -1431,9 +1062,6 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         return {"ok": True}
 
     async def run_enhancement(job: Job, deadline: float) -> EnhancementResult:
-        result = await _official_enhancement_request(state, job, state.official_deadline(deadline))
-        if result is not None:
-            return result
         try:
             result = await state.enhancement_result(job, deadline)
         except asyncio.TimeoutError as exc:
@@ -1513,142 +1141,6 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         finally:
             if not response_owns_cleanup:
                 await cleanup()
-
-    async def run_job(job: Job, deadline: float) -> Response | DraftResponse | TranscriptionResponse:
-        state.enqueue(job)
-        completed = False
-        try:
-            outcome = await _backend_request(state, job, state.official_deadline(deadline))
-            if isinstance(outcome, Response) and _retryable(outcome.status_code) and state.idle_capacity(job):
-                try:
-                    result = await state.swarm_result(job, deadline)
-                except asyncio.TimeoutError:
-                    result = None
-                if result is not None:
-                    outcome = result
-            completed = True
-            return outcome
-        finally:
-            state.finish(job, completed=completed)
-
-    async def flight_result(flight: TimingFlight, token: str, deadline: float) -> TranscriptionResponse | None:
-        try:
-            result = await asyncio.wait_for(asyncio.shield(flight.result), timeout=_remaining(deadline))
-        except asyncio.TimeoutError as exc:
-            raise HTTPException(503, "timing request timed out") from exc
-        return result.model_copy(update={"accessToken": token}) if result else None
-
-    async def cached_timing(task_id: str, token: str, deadline: float) -> TranscriptionResponse | None:
-        cached = state.cache.get(task_id, token)
-        if cached is not None:
-            return cached
-        flight = state.timing_flights.get(_timing_key(task_id, token))
-        return None if flight is None else await flight_result(flight, token, deadline)
-
-    @service.post("/v1/timing/lookup", response_model=TranscriptionResponse)
-    async def lookup(request: Request, body: TaskBody) -> TranscriptionResponse:
-        token = _access_token(request, required=False)
-        deadline = time.monotonic() + resolved.request_timeout_seconds
-        timing = await cached_timing(body.taskId, token, deadline) if token else None
-        if timing is None:
-            raise HTTPException(404, "timing not found")
-        return timing
-
-    @service.post("/v1/draft", response_model=DraftResponse)
-    async def draft(request: Request, body: TaskBody) -> Response | DraftResponse:
-        token = _access_token(request, required=False)
-        if token is None:
-            raise HTTPException(404, "timing not found")
-        request_id = parse_request_id(request)
-        state.admit()
-        deadline = time.monotonic() + resolved.request_timeout_seconds
-        try:
-            timing = await cached_timing(body.taskId, token, deadline)
-            if timing is None:
-                raise HTTPException(404, "timing not found")
-            if time.monotonic() >= deadline:
-                raise HTTPException(503, "draft request timed out")
-            try:
-                payload = DraftPayload(
-                    taskId=timing.taskId,
-                    tracks=[
-                        {"lane": track.lane, "fieldName": f"audio:{index}"}
-                        for index, track in enumerate(timing.tracks)
-                    ],
-                    options=body.options,
-                )
-            except ValidationError as exc:
-                raise HTTPException(422, exc.errors(include_context=False, include_input=False)) from exc
-            return await run_job(Job(request_id, "draft", payload, timing=timing), deadline)
-        finally:
-            state.inflight -= 1
-
-    @service.post("/v1/transcribe", response_model=TranscriptionResponse)
-    async def transcribe(request: Request) -> Response | TranscriptionResponse:
-        require_local_proxy(request)
-        token = _access_token(request)
-        request_id = parse_request_id(request)
-        check_content_length(request, resolved.max_request_bytes)
-        state.admit()
-        deadline = time.monotonic() + resolved.request_timeout_seconds
-        uploads: list[UploadFile] = []
-        try:
-            form = await read_form(request)
-            uploads = [value for _, value in form.multi_items() if isinstance(value, UploadFile)]
-            payload, raw_payload, files = parse_draft_form(form)
-            with tempfile.TemporaryDirectory(prefix="babel-coordinator-") as temporary:
-                paths: dict[str, Path] = {}
-                filenames: dict[str, str] = {}
-                types: dict[str, str] = {}
-                audio_digests: list[str] = []
-                for index, track in enumerate(payload.tracks):
-                    upload = files[track.fieldName]
-                    path = Path(temporary) / f"track-{index}.wav"
-                    audio_digests.append(await copy_wav_upload(
-                        upload, path, resolved.max_track_bytes, resolved.max_audio_seconds
-                    ))
-                    await upload.close()
-                    uploads.remove(upload)
-                    paths[track.fieldName] = path
-                    filenames[track.fieldName] = upload.filename or f"track-{index}.wav"
-                    types[track.fieldName] = upload.content_type or "audio/wav"
-                identity = _timing_input_digest(payload, tuple(audio_digests))
-                cached = state.cache.get(payload.taskId, token, identity)
-                if cached is not None:
-                    return cached
-                if state.cache.exists(payload.taskId, token):
-                    raise HTTPException(409, "task ID already belongs to different transcription input")
-                key = _timing_key(payload.taskId, token)
-                flight = state.timing_flights.get(key)
-                if flight is not None:
-                    if flight.input_digest != identity:
-                        raise HTTPException(409, "task ID already belongs to different transcription input")
-                    result = await flight_result(flight, token, deadline)
-                    if result is None:
-                        raise HTTPException(503, "timing request failed")
-                    return result
-                flight = TimingFlight(identity)
-                state.timing_flights[key] = flight
-                try:
-                    response = await run_job(Job(request_id, "transcribe", payload, raw_payload,
-                                                 paths, filenames, types), deadline)
-                    if isinstance(response, Response):
-                        return response
-                    try:
-                        state.cache.put(response, token, identity)
-                    except ValueError as exc:
-                        raise HTTPException(503, "timing result exceeds cache capacity") from exc
-                    flight.result.set_result(response)
-                    return response.model_copy(update={"accessToken": token})
-                finally:
-                    if not flight.result.done():
-                        flight.result.set_result(None)
-                    state.timing_flights.pop(key, None)
-        finally:
-            try:
-                await asyncio.gather(*(upload.close() for upload in uploads), return_exceptions=True)
-            finally:
-                state.inflight -= 1
 
     return service
 

@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "l0-draft-engine"
 version = "1.0.0"
-description = "Private two-track L0 drafting engine"
+description = "Public coordinator for the Babel GPU volunteer swarm"
 requires-python = ">=3.10"
 dynamic = ["dependencies"]
 
 [tool.setuptools.dynamic]
-dependencies = {file = ["requirements.txt"]}
+dependencies = {file = ["requirements-coordinator.txt"]}
 
 [tool.setuptools.packages.find]
 include = ["l0_draft_engine*"]

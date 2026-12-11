@@ -1,4 +1,4 @@
-"""Shared-E2E donor contract and official-first routing, separate from legacy L0 semantics.
+"""Shared-E2E donor contract and swarm routing, separate from legacy L0 semantics.
 
 Swarm model protocol v2 (``babel-e2e-swarm-model-v2``), the current release:
 - ``e2e-transcribe`` (timing) is CTC timing words from the release's shared encoder. Any worker whose
@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 from bisect import bisect_left
-from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
@@ -22,7 +21,6 @@ import tempfile
 import time
 from typing import Annotated, Literal
 
-import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -98,19 +96,6 @@ class _Release(BaseModel):
     def operations(self, *, timing: bool, drafting: bool) -> dict:
         raise NotImplementedError
 
-    def matches_report(self, report: object) -> bool:
-        """An official backend admitted for timing: this release's exact acoustic identity, CTC timing."""
-        if (not isinstance(report, dict) or report.get("ready") is not True
-                or report.get("neuralCpuFallback") is not False or report.get("llm") is not False
-                or ("privateValidation" in report and report["privateValidation"] is not False)):
-            return False
-        expected = self.capability(drafting=False)
-        if any(report.get(key) != expected[key] for key in
-               ("protocol", "release", "provider", "audio")):
-            return False
-        model = report.get("e2e")
-        return isinstance(model, dict) and all(model.get(k) == v for k, v in expected["e2e"].items())
-
 
 class E2EModel(_Release):
     """The current release (protocol v2): timing, and LLM drafting when ``llm`` is configured."""
@@ -137,11 +122,6 @@ class LegacyE2EModel(_Release):
 
     def capability(self, *, drafting: bool) -> dict:
         return {**super().capability(drafting=drafting), "resources": {"e2e/decoder.json": self.decoderSha256}}
-
-    def matches_report(self, report: object) -> bool:
-        resources = report.get("resources") if isinstance(report, dict) else None
-        return (super().matches_report(report) and isinstance(resources, dict)
-                and resources.get("e2e/decoder.json") == self.decoderSha256)
 
 
 ReleaseModel = Annotated[E2EModel | LegacyE2EModel, Field(discriminator="protocol")]
@@ -434,7 +414,7 @@ def validate_result(job, value: dict) -> E2ETiming | E2EDraftResult:
     return result
 
 
-def mount_routes(service, state, settings, transport):
+def mount_routes(service, state, settings):
     # Imported after coordinator classes exist; the replacement uses the same lease registry.
     from .coordinator import Job, TimingCache, _access_token, _timing_key, _token_digest, until_disconnect
 
@@ -462,105 +442,32 @@ def mount_routes(service, state, settings, transport):
                 return model
         raise HTTPException(426, "negotiate a served shared E2E release before upload")
 
-    def headers(model: E2EModel | LegacyE2EModel, token: str | None = None, request_id: str | None = None):
-        result = {"X-Babel-E2E-Release": model.release}
-        if settings.e2e_remote_key:
-            result["X-Babel-Remote-Key"] = settings.e2e_remote_key
-        if token is not None:
-            result["Authorization"] = f"Bearer {token}"
-        if request_id is not None:
-            result["X-Babel-Request-Id"] = request_id
-        return result
-
     def idle_worker(operation: str, model: E2EModel | LegacyE2EModel) -> bool:
         state.prune()
         return any(worker.job_id is None and operation in worker.operations
                    and serves(worker.e2e_model, operation, model) for worker in state.workers.values())
 
-    async def compatible_backends(model: E2EModel | LegacyE2EModel):
-        for base in state.ordered_backends("e2e-transcribe", settings.e2e_backend_urls):
-            try:
-                response = await transport.get(f"{base}/v1/e2e/capabilities", headers=headers(model), timeout=2.0)
-                if response.is_success:
-                    report = response.json()
-                    if model.matches_report(report):
-                        yield base, report
-            except (httpx.TransportError, ValueError):
-                continue
-
-    async def release_report(model: E2EModel | LegacyE2EModel) -> dict | None:
-        drafting = idle_worker("e2e-draft", model)
-        async for _base, report in compatible_backends(model):
-            # Preserve the actual upstream provenance for already-installed clients; official
-            # backends time only, so drafting readiness is this coordinator's LLM swarm.
-            return {**report, "operations": model.operations(timing=True, drafting=drafting)}
+    def release_report(model: E2EModel | LegacyE2EModel) -> dict | None:
         if idle_worker("e2e-transcribe", model):
-            return model.capability(drafting=drafting)
+            return model.capability(drafting=idle_worker("e2e-draft", model))
         return None
 
     @service.get("/v1/e2e/capabilities")
     async def capabilities(request: Request):
         requested = admitted(request, discovery=True)
-        reports = {model.release: await release_report(model) for model in releases}
+        reports = {model.release: release_report(model) for model in releases}
         chosen = requested or next((model for model in releases if reports[model.release]), None)
         report = reports[chosen.release] if chosen else None
         if report is None:
-            raise HTTPException(503, "no ready compatible official or swarm L0 replacement is available")
+            raise HTTPException(503, "no ready compatible swarm L0 replacement is available")
         # Every served release with its per-operation readiness, whichever release the top level describes.
         return {**report, "releases": {model.release: (reports[model.release] or {}).get("operations")
                                        or model.operations(timing=False, drafting=False) for model in releases}}
-
-    async def official(job, token: str, deadline: float):
-        """Official backends serve timing only; drafting is LLM swarm work."""
-        async for base, _report in compatible_backends(job.payload.e2eModel):
-            remaining = min(settings.backend_timeout_seconds, deadline - time.monotonic())
-            if remaining <= 0:
-                return None
-            job.backend_url = base
-            started = time.perf_counter()
-            try:
-                async with asyncio.timeout(remaining):
-                    payload = {"taskId": job.payload.taskId, "tracks": [
-                        {"lane": track.lane, "fieldName": track.fieldName} for track in job.payload.tracks],
-                        **({"multiPeer": job.payload.multiPeer} if job.payload.multiPeer else {})}
-                    with ExitStack() as streams:
-                        response = await transport.post(f"{base}/v1/e2e/transcribe", files=job.upload_files(streams),
-                            data={"payload": json.dumps(payload)}, headers=headers(job.payload.e2eModel, token, job.request_id),
-                            timeout=remaining)
-                if response.is_success:
-                    result = validate_result(job, response.json())
-                    state.record_backend_success(job, base, time.perf_counter() - started)
-                    return result
-                refusal = response.json() if response.status_code == 422 else None
-                if isinstance(refusal, dict) and isinstance(refusal.get("detail"), str):
-                    # The release's runtime refused this input (e.g. more speakers than its timing model reads); every
-                    # backend and donor of the release would, so the owner gets that reason instead of another attempt.
-                    raise HTTPException(422, refusal["detail"])
-            except (httpx.ConnectError, httpx.ConnectTimeout):
-                continue
-            except (httpx.TransportError, TimeoutError) as exc:
-                # An admitted POST can outlive its connection. Reconcile a completed
-                # transcription, but never duplicate uncertain GPU work on a donor.
-                try:
-                    lookup = await transport.post(f"{base}/v1/e2e/timing/lookup",
-                        json={"taskId": job.payload.taskId}, headers=headers(job.payload.e2eModel, token), timeout=5.0)
-                    if lookup.is_success:
-                        return validate_result(job, lookup.json())
-                except (httpx.TransportError, ValueError, ValidationError):
-                    pass
-                raise HTTPException(503, "official L0 outcome is uncertain; no automatic inference replay was made") from exc
-            except (ValueError, ValidationError):
-                continue
-        return None
 
     async def dispatch(job, token, request):
         deadline = time.monotonic() + settings.request_timeout_seconds
         state.enqueue(job)
         async def execute():
-            if job.operation == "e2e-transcribe":
-                result = await official(job, token, state.official_deadline(deadline))
-                if result is not None:
-                    return result
             try:
                 result = await state.swarm_result(job, deadline)
             except asyncio.TimeoutError:
@@ -610,7 +517,7 @@ def mount_routes(service, state, settings, transport):
 
     @service.get("/v1/e2e/queue/{request_id}")
     async def queue_status(request_id: str, request: Request):
-        model = admitted(request)
+        admitted(request)
         token = _access_token(request)
         status = state.status(request_id, token)
         if status is None:
@@ -618,14 +525,6 @@ def mount_routes(service, state, settings, transport):
         job = state.by_request_id.get(request_id)
         if job and job.operation not in OPERATIONS:
             raise HTTPException(404, "request ID not found")
-        if job and job.backend_url:
-            try:
-                response = await transport.get(f"{job.backend_url}/v1/e2e/queue/{request_id}",
-                                               headers=headers(model, token), timeout=2.0)
-                if response.is_success:
-                    return response.json()
-            except (httpx.TransportError, ValueError):
-                pass
         return status
 
     def owned_timing(task_id, token, model):

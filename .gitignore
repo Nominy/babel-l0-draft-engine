@@ -4,7 +4,5 @@ __pycache__/
 .pytest_cache/
 .venv/
 .cache/
-models/*
-!models/.gitkeep
 .logs/
 *.egg-info/

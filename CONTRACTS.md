@@ -43,7 +43,6 @@ Timing cached under an older release, or that the enforced release would reject,
 Why: 2f38c13, 9fde2cf — cached timings outlived the release that must produce them.
 Guarded by:
 - `tests/test_e2e_swarm.py` — `test_contract_C_RELEASE_1_timing_cached_under_an_older_release_is_retimed_with_the_current_model`
-- `tests/test_coordinator.py` — `test_contract_C_RELEASE_1_timing_cached_without_release_enforcement_is_recomputed_once_enforced`
 
 ## C-WORKERS-1 — Worker registrations are capped
 The coordinator accepts at most `COORDINATOR_MAX_WORKERS` (default 256) registered workers, pruning idle workers first.
@@ -51,24 +50,12 @@ Why: a49f6e8 — unbounded registrations.
 Guarded by:
 - `tests/test_coordinator_enhancement.py` — `test_contract_C_WORKERS_1_worker_registry_is_bounded_and_prunes_idle_workers_first`
 
-## C-ASR-1 — ASR word ends are clamped to the segment
-A recognised word ending at (or a float hair past) its segment's end is kept with its end clamped to the segment, never dropped.
-Why: ee58d8d, 4fb89e2 — words on GigaAM's final frame vanished from drafts.
-Guarded by:
-- `tests/test_engine.py` — `test_contract_C_ASR_1_word_ending_on_final_gigaam_frame_is_kept_despite_float_error`
-
 ## C-HTTP-1 — Oversized JSON bodies answer 413
-JSON bodies over their limit answer 413 (not a 400 parse error), and public `/v1/draft` and `/v1/timing/lookup` bodies are bounded by the JSON limit.
+JSON bodies over their limit answer 413 (not a 400 parse error), and public `/v1/e2e/draft` and `/v1/e2e/timing/lookup` bodies are bounded by the JSON limit.
 Why: 0472dcc, d209ac9.
 Guarded by:
 - `tests/test_coordinator.py` — `test_contract_C_HTTP_1_oversized_worker_json_answers_413_not_a_parse_error`
 - `tests/test_coordinator.py` — `test_contract_C_HTTP_1_public_task_json_bodies_use_the_json_limit_not_the_upload_limit`
-
-## C-HTTP-2 — Draft options that don't match the timing answer 422
-`/v1/draft` options inconsistent with the timing (unknown preserved lane, duplicate timing lane) answer 422, not 500.
-Why: ea33b52.
-Guarded by:
-- `tests/test_app.py` — `test_contract_C_HTTP_2_draft_rejects_options_that_do_not_match_the_timing`
 
 ## C-BUSY-1 — Capacity exhaustion answers 503, not a hang or crash
 A duplicate upload outliving its wait on the first flight, or a timing larger than the cache, answers 503.
@@ -82,27 +69,6 @@ A worker cannot complete another task's or another model's job; such results are
 Why: swarm result integrity (owner isolation).
 Guarded by:
 - `tests/test_e2e_swarm.py` — `test_contract_C_JOB_1_worker_cannot_complete_another_task_or_model`
-
-## C-RPC-1 — Unusable inference RPC timeouts are rejected up front
-An unusable `BABEL_INFERENCE_RPC_SECONDS` (nan, inf, huge, ≤0, non-numeric) is rejected before any request is sent, so the backend is neither hung nor killed.
-Why: 93e2279.
-Guarded by:
-- `tests/test_browser_engine.py` — `test_contract_C_RPC_1_rpc_rejects_unusable_timeout_before_sending`
-
-## C-ENHANCE-1 — Compatible clients use the prepared backend model
-Remote enhancement accepts a different client implementation fingerprint when model ID and source graph match. Results must identify the backend's own prepared implementation; source identity, track order, WAV digests and clocks remain validated.
-Why: Store Gold 0.4.6 was rejected with HTTP 422 by healthy older official backends solely because its build fingerprint differed.
-Guarded by:
-- `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_1_client_build_fingerprint_does_not_reject_the_same_model`
-- `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_1_wrong_backend_result_build_is_still_rejected`
-- `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_1_changed_source_graph_is_rejected_before_inference`
-
-## C-ENHANCE-2 — An engine proves and serves denoising without its speech model
-The official engine proves ZipEnhancer at startup by enhancing two generated lanes through the same path requests take, and advertises the build that did it; it then serves 1–8 lanes. A runtime packaged for another speech model than this release answers timing and drafting with 503 without reaching the worker, so those requests cannot take healthy denoising down.
-Why: 2026-11-20 — the current Gold runtime cannot pass the legacy speech preflight, so no engine newer than the pair-only ones could start; they answered 422 to every 1- and 3+-speaker denoise request.
-Guarded by:
-- `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_2_prepare_advertises_the_build_that_enhanced_its_generated_lanes`
-- `tests/test_browser_engine.py` — `test_contract_C_ENHANCE_2_runtime_of_another_speech_model_refuses_timing_and_drafting_without_reaching_the_worker`
 
 ## C-VOLUNTEER-1 — A failing volunteer does not fail a denoise request another volunteer can complete
 When a volunteer reports an error or uploads a result that does not match the request, the denoise request moves to another volunteer that is at hand (busy with other work, or polled within ten seconds), at most three volunteers per request; the volunteer that failed is not offered that request again, its lost lease cannot complete it, and any download or upload it still has open is cut so the next volunteer gets the audio at once. Past `COORDINATOR_QUEUE_SECONDS`, a queued denoise request keeps waiting up to `COORDINATOR_ENHANCE_QUEUE_SECONDS` (default 60) for as long as such a volunteer is at hand; the longer wait never shortens the ordinary one. With no other volunteer at hand the owner gets 503 at once, as before.
@@ -138,4 +104,3 @@ After a denoise job moves to another volunteer, the owner's queue status keeps t
 Why: published Gold clients abort a denoise request whose progress regresses, so a visible restart would turn a rescued job into a client error.
 Guarded by:
 - `tests/test_coordinator_enhancement.py` — `test_contract_C_VOLUNTEER_4_owner_progress_never_moves_backwards_when_the_job_changes_volunteers`
-

@@ -75,7 +75,7 @@ def files(pair: tuple[bytes, bytes] | None = None) -> dict:
 
 
 def settings(tmp_path: Path, **changes) -> CoordinatorSettings:
-    values = dict(backend_urls=("http://asr-only",), cache_dir=tmp_path / "cache",
+    values = dict(cache_dir=tmp_path / "cache",
                   max_track_bytes=4096, max_request_bytes=12_000,
                   queue_seconds=5, lease_seconds=5, request_timeout_seconds=15)
     return CoordinatorSettings(**{**values, **changes})
@@ -83,15 +83,9 @@ def settings(tmp_path: Path, **changes) -> CoordinatorSettings:
 
 @asynccontextmanager
 async def environment(tmp_path: Path, **changes):
-    def forbidden_backend(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/health":
-            return httpx.Response(200, json={"ok": True, "release": RELEASE_ID})
-        raise AssertionError(f"enhancement audio must not reach an ASR-only backend: {request.url}")
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden_backend)) as upstream:
-        app = create_app(settings(tmp_path, **changes), client=upstream)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
-            yield app, client
+    app = create_app(settings(tmp_path, **changes))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
+        yield app, client
 
 
 async def register(client: httpx.AsyncClient, *, model: dict | None = MODEL, operations=None,
@@ -163,7 +157,7 @@ def assert_clean(app, job) -> None:
     assert state.inflight == 0 and not state.jobs and not state.by_request_id and not state.waiting
     assert all(worker.job_id is None for worker in state.workers.values())
     assert not any(path.exists() for path in (*job.paths.values(), *job.output_paths.values()))
-    assert not list(state.cache.directory.iterdir())
+    assert not list(state.settings.cache_dir.glob("*.json"))
 
 
 @pytest.mark.anyio
@@ -202,11 +196,10 @@ async def test_round_trip_preserves_originals_and_protects_completed_status(tmp_
         assert_clean(app, job)
 
 @pytest.mark.anyio
-async def test_swarm_only_coordinator_serves_enhancement_from_a_volunteer_and_reports_its_own_health(tmp_path):
-    async with environment(tmp_path, backend_urls=()) as (app, client):
-        assert CoordinatorSettings(cache_dir=tmp_path / "cache").backend_urls == ()
+async def test_coordinator_serves_enhancement_from_a_volunteer_and_reports_its_own_health(tmp_path):
+    async with environment(tmp_path) as (app, client):
         health = (await client.get("/health")).json()
-        assert health["service"] == "coordinator" and health["backendsAvailable"] is False
+        assert health == {"ok": True, "service": "coordinator", "swarm": {"workers": 0, "jobs": 0, "queued": 0}}
         worker = await register(client)
         body = payload()
         _, pending, job = await admitted(app, client, body=body)
@@ -218,169 +211,13 @@ async def test_swarm_only_coordinator_serves_enhancement_from_a_volunteer_and_re
         assert_clean(app, job)
 
 
-def official_response(body, outputs=None, *, wrong_task=False):
-    outputs = outputs or (wav(), wav())
-    boundary = "official-enhancement-proof"
-    metadata = {"ok": True, "provider": "swarm",
-                "taskId": "other-task" if wrong_task else body["taskId"], **result(body, outputs)}
-    parts = [(f"--{boundary}\r\nContent-Disposition: form-data; name=\"result\"\r\n\r\n".encode()
-              + json.dumps(metadata).encode() + b"\r\n")]
-    for index, audio in enumerate(outputs, 1):
-        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"audio:{index}\"; filename=\"{index}.wav\"\r\nContent-Type: audio/wav\r\n\r\n".encode()
-                     + audio + b"\r\n")
-    parts.append(f"--{boundary}--\r\n".encode())
-    return httpx.Response(200, content=b"".join(parts),
-                          headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-
-
-@pytest.mark.anyio
-async def test_official_enhancement_has_priority_over_idle_swarm_and_cleans_outputs(tmp_path, monkeypatch):
-    clock = [time.monotonic()]
-    monkeypatch.setattr(coordinator_module, "time",
-                        SimpleNamespace(monotonic=lambda: clock[0], perf_counter=lambda: clock[0]))
-    entered, finish = asyncio.Event(), asyncio.Event()
-    body = payload()
-    changed = bytearray(wav())
-    changed[-2:] = b"\x00\x08"
-    outputs = (bytes(changed), wav())
-
-    async def backend(request):
-        if request.url.path == "/health":
-            return httpx.Response(200, json={"ok": True, "release": RELEASE_ID,
-                                             "enhancement": {**MODEL, "provider": "webgpu"}})
-        assert request.url.path == "/v1/enhance"
-        entered.set()
-        await finish.wait()
-        clock[0] += 1.0
-        return official_response(body, outputs)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as upstream:
-        app = create_app(settings(tmp_path), client=upstream)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
-            worker = await register(client)
-            request_id = str(uuid.uuid4())
-            pending = asyncio.create_task(submit(client, request_id, body))
-            try:
-                await asyncio.wait_for(entered.wait(), 3)
-                job = app.state.coordinator.by_request_id[request_id]
-                assert not app.state.coordinator.waiting
-                assert (await client.post("/v1/workers/lease", json=worker)).status_code == 204
-                assert job.backend_url == "http://asr-only"
-                finish.set()
-                response = await asyncio.wait_for(pending, 3)
-                assert response.status_code == 200
-                parts = multipart_result(response)
-                assert parts["audio:1"] == outputs[0] != wav()
-                assert app.state.coordinator.backend_throughput["http://asr-only"]["enhance"] > 0
-                assert_clean(app, job)
-            finally:
-                finish.set()
-                pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("failure", ["unavailable", "other-model", "wrong-task", "corrupt-wave", "stall"])
-async def test_official_failure_enables_swarm_only_after_validation_fails(tmp_path, failure):
-    calls = []
-    body = payload()
-
-    async def backend(request):
-        calls.append(request.url.path)
-        if request.url.path == "/health":
-            model = {**MODEL, **({"id": "zipenhancer-webgpu-other"} if failure == "other-model" else {})}
-            return httpx.Response(200, json={"ok": True, "release": RELEASE_ID,
-                                             "enhancement": {**model, "provider": "webgpu"}})
-        assert request.url.path == "/v1/enhance"
-        if failure == "unavailable":
-            return httpx.Response(503)
-        if failure == "stall":
-            await asyncio.Event().wait()
-        response = official_response(body, wrong_task=failure == "wrong-task")
-        if failure == "corrupt-wave":
-            response = httpx.Response(200, content=response.content.replace(wav(), wav()[:-2] + b"\x00\x09", 1),
-                                      headers={"Content-Type": response.headers["content-type"]})
-        return response
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as upstream:
-        app = create_app(settings(tmp_path, queue_seconds=0.2, lease_seconds=0.3,
-                                  request_timeout_seconds=1.2), client=upstream)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
-            worker = await register(client)
-            _, pending, job = await admitted(app, client, body=body)
-            assert calls == (["/health"] if failure == "other-model" else ["/health", "/v1/enhance"])
-            assert not app.state.coordinator.backend_throughput
-            leased = await lease(client, worker)
-            assert (await complete(client, worker, leased, body)).status_code == 200
-            assert (await pending).status_code == 200
-            assert_clean(app, job)
-
-
-@pytest.mark.anyio
-async def test_official_backend_with_another_build_of_the_same_model_serves_enhancement(tmp_path):
-    # The descriptor sha256 hashes client source; another build of the same model id is compatible.
-    body = payload()
-    calls = []
-
-    async def backend(request):
-        calls.append(request.url.path)
-        if request.url.path == "/health":
-            return httpx.Response(200, json={"ok": True, "release": RELEASE_ID,
-                                             "enhancement": {**MODEL, "sha256": "2" * 64, "provider": "webgpu"}})
-        return official_response(body)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as upstream:
-        app = create_app(settings(tmp_path), client=upstream)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
-            response = await submit(client, str(uuid.uuid4()), body)
-            assert response.status_code == 200, response.text
-            assert calls == ["/health", "/v1/enhance"]
-            assert not app.state.coordinator.jobs
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("stall_phase", ["health", "enhance"])
-async def test_stalled_official_leaves_time_for_next_enhancement_official(tmp_path, stall_phase):
-    body = payload()
-    attempts = []
-    changed = wav()[:-2] + b"\x00\x08"
-
-    async def backend(request):
-        attempts.append((request.url.host, request.url.path))
-        if request.url.host == "stalled" and (
-                stall_phase == "health" or request.url.path == "/v1/enhance"):
-            await asyncio.Event().wait()
-        if request.url.path == "/health":
-            return httpx.Response(200, json={"ok": True, "release": RELEASE_ID,
-                                             "enhancement": {**MODEL, "provider": "webgpu"}})
-        return official_response(body, (changed, changed))
-
-    config = settings(tmp_path, backend_urls=("http://stalled", "http://healthy"),
-                      queue_seconds=0.2, lease_seconds=0.3, request_timeout_seconds=1.2)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as upstream:
-        app = create_app(config, client=upstream)
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://coordinator") as client:
-            await register(client)
-            response = await submit(client, str(uuid.uuid4()), body)
-            assert response.status_code == 200, response.text
-            parts = multipart_result(response)
-            assert parts["audio:1"] == parts["audio:2"] == changed
-            assert attempts == [
-                ("stalled", "/health"),
-                *([("stalled", "/v1/enhance")] if stall_phase == "enhance" else []),
-                ("healthy", "/health"), ("healthy", "/v1/enhance"),
-            ]
-
-
 @pytest.mark.anyio
 async def test_model_capability_not_build_hash_and_busy_matching_worker_receive_queued_jobs(tmp_path):
     async with environment(tmp_path) as (app, client):
-        old = await register(client, model=None)
         other_build = await register(client, model={**MODEL, "sha256": "2" * 64})
         matching = await register(client)
         first_id, first, first_job = await admitted(app, client)
         second_id, second, second_job = await admitted(app, client)
-        assert (await client.post("/v1/workers/lease", json=old)).status_code == 204, "no model, no lease"
         first_lease = await lease(client, other_build)
         assert first_lease["jobId"] == first_job.job_id, "another build of the same model id is compatible"
         second_lease = await lease(client, matching)
@@ -447,22 +284,6 @@ async def test_invalid_client_ids_rejected_for_registration_and_enhancement(tmp_
         assert app.state.coordinator.inflight == 0 and not app.state.coordinator.jobs
 
 
-@pytest.mark.parametrize("operation", ["transcribe", "draft"])
-def test_client_id_does_not_exclude_asr_or_draft(operation):
-    worker = coordinator_module.Worker("token", time.monotonic(), client_id=CLIENT_ID)
-    job = coordinator_module.Job(
-        request_id="request", operation=operation,
-        payload=coordinator_module.DraftPayload.model_validate({
-            "taskId": "task", "tracks": [
-                {"lane": "speaker-1", "fieldName": "audio:1"},
-                {"lane": "speaker-2", "fieldName": "audio:2"},
-            ],
-        }),
-        raw_payload="", paths={}, filenames={}, types={}, result=None,
-    )
-    assert worker.accepts(job)
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("candidate_state", [
     "fast", "stale", "never-polled", "busy", "own-client", "other-build", "small-lease",
@@ -492,7 +313,7 @@ async def test_measured_fast_worker_preference_is_compatible_and_bounded(tmp_pat
         elif candidate_state == "small-lease":
             candidate.max_lease_bytes = job.lease_response_bytes - 1
         elif candidate_state == "different-operation":
-            candidate.throughput = {"transcribe": 100.0}
+            candidate.throughput = {"e2e-transcribe": 100.0}
         elif candidate_state == "unknown":
             candidate.throughput.clear()
             current_worker.throughput.clear()
@@ -510,7 +331,7 @@ async def test_measured_fast_worker_preference_is_compatible_and_bounded(tmp_pat
 
 
 @pytest.mark.anyio
-async def test_throughput_ewma_and_official_order_are_per_operation(tmp_path):
+async def test_throughput_ewma_is_per_operation(tmp_path):
     async with environment(tmp_path) as (app, client):
         worker = await register(client)
         _, pending, job = await admitted(app, client)
@@ -523,12 +344,6 @@ async def test_throughput_ewma_and_official_order_are_per_operation(tmp_path):
         assert scores == {"enhance": pytest.approx(0.0125)}
         state.record_throughput(scores, job, 0.0)
         assert scores == {"enhance": pytest.approx(0.0125)}
-        urls = ("http://first", "http://second")
-        assert state.ordered_backends("enhance", urls) == list(urls)
-        state.record_backend_success(job, urls[0], 2.0)
-        state.record_backend_success(job, urls[1], 1.0)
-        assert state.ordered_backends("enhance", urls) == list(reversed(urls))
-        assert state.ordered_backends("transcribe", urls) == list(urls)
         leased = await lease(client, worker)
         assert (await complete(client, worker, leased, payload())).status_code == 200
         assert state.workers[worker["workerId"]].throughput["enhance"] > 0
@@ -570,14 +385,13 @@ async def test_registration_rejects_inconsistent_or_unpinned_capabilities(tmp_pa
 
 
 @pytest.mark.anyio
-async def test_no_matching_worker_is_bounded_without_any_asr_fallback(tmp_path):
+async def test_unleased_denoise_job_is_bounded(tmp_path):
     async with environment(tmp_path, queue_seconds=0.01) as (app, client):
-        await register(client, model=None)
         await register(client, model={**MODEL, "sha256": "2" * 64})
         response = await asyncio.wait_for(submit(client, str(uuid.uuid4())), timeout=2)
         assert response.status_code == 503 and "Originals are unchanged" in response.text
         assert app.state.coordinator.inflight == 0 and not app.state.coordinator.jobs
-        assert not list(app.state.coordinator.cache.directory.iterdir())
+        assert not list(app.state.coordinator.settings.cache_dir.glob("*.json"))
 
 
 @pytest.mark.anyio
@@ -911,6 +725,7 @@ async def test_contract_C_WORKERS_1_worker_registry_is_bounded_and_prunes_idle_w
         await register(client)
         full = await client.post("/v1/workers/register", headers=RELEASE_HEADERS, json={
             "modelBundleSchema": "babel-browser-model-bundle-v3", "modelRelease": RELEASE_ID, "protocolVersion": 3,
+            "operations": ["enhance"], "enhancementModel": MODEL,
         })
         assert full.status_code == 503
         assert full.headers["Retry-After"]
