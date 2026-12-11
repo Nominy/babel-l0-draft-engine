@@ -2,8 +2,8 @@
 param(
     [Parameter(Mandatory = $true)][ValidateSet("engine", "tunnel")][string]$Mode,
     [ValidateRange(1, 65535)][int]$Port = 8767,
-    # Deployed revision to serve. The failover must match the homeserver's
-    # committed checkout, never an in-progress working tree.
+    # Deployed revision to serve: a committed checkout, never an in-progress
+    # working tree.
     [string]$EngineRoot = "",
     [string]$EngineStartScript = "Start-Windows.ps1",
     # SSH destination of the reverse tunnel (user@host); defaults to $env:L0_TUNNEL_TARGET.

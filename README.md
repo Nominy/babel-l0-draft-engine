@@ -16,53 +16,11 @@ Worker registration is bounded: `COORDINATOR_MAX_WORKERS` (default 256) caps reg
 
 The finite owner deadline reserves up to the configured swarm queue-plus-lease duration, capped at half the remaining time. Official attempts share the earlier phase so one stalled endpoint cannot consume every fallback opportunity. Transport failures, invalid results, HTTP 408/429 and server errors allow fallback; ordinary input-validation errors are not retried through the swarm.
 
-### Managed deployments and home maintenance
+### Production
 
-| Deployment | Supervision | Local / public-loopback port | State |
-|---|---|---|---|
-| Windows combined L0 + single-pass FP32 ZipEnhancer 0.2.52 | `Babel Official GPU Engine 0.2.52`, `Babel Official GPU Reviewgen Tunnel 0.2.52` | 8774 / 28774 | Verified FP32 primary; no numerical retry or duplicate recovery assets |
-| Windows combined L0 + ZipEnhancer 0.2.51 | `Babel Official GPU Engine 0.2.51`, `Babel Official GPU Reviewgen Tunnel 0.2.51` | 8773 / 28773 | Verified inference with protocol-compatible local recovery progress |
-| Withdrawn 0.2.50 combined service | `Babel Official GPU Engine 0.2.50`, `Babel Official GPU Reviewgen Tunnel 0.2.50` | 8772 / 28772 | Retained for rollback; excluded from the active pool |
-| Previous combined 0.2.49 service | `Babel Official GPU Engine`, `Babel Official GPU Reviewgen Tunnel` | 8771 / 28771 | Compatibility-patched; operator-stopped after GPU-memory preflight failure |
-| Previous ASR-only service | Existing service/tunnel retained | public 28770 | Retained for rollback; excluded from the active pool |
-| Home combined service | `babel-official-inference.service`, `babel-official-inference-tunnel.service` | 8769 / 38770 | Inference stopped/disabled and excluded pending numerical validation |
+The coordinator runs on `ethernetservers` as `babel-cdenoise-r2-coordinator.service` (loopback port 18770, release `/opt/babel/releases/l0-swarm-20261210-r10`, whose code is `main` at merge `d667585`). Volunteers in the swarm do the inference. Other machines, including the home server, take part only as swarm volunteers; CI runs the tests and deploys nothing.
 
-The active public pool is `COORDINATOR_BACKEND_URLS=http://127.0.0.1:28774,http://127.0.0.1:28773,http://127.0.0.1:28771`: the new FP32 primary, the progress-safe previous version, and the published previous-model service. Withdrawn/duplicate official routes are not charged a share of the attempt budget. The coordinator service/drop-in is `babel-cdenoise-r2-coordinator.service`; its timing cache is preserved. Current Windows files are in `D:/babel_deployments/official-inference-20261012-r3`; older services/directories and versioned donors remain intact during rollout. The primary-FP32 model hash is `e49ff4eddca319ade69d7c34f10f5c67dab8bd39060b273fb070edd107fa5bbc`. ZipEnhancer itself no longer requires `shader-f16`; the combined GigaAM/C-denoise service still does. The 0.2.51 Store review is not replaced by this root-fix preparation.
-
-The 2026-11-06 compatibility hotfix removes obsolete client-build fingerprint equality
-from the three official engine deployments without changing their model assets.
-Their existing scheduled engine tasks now launch the actual workloads in
-`psmux` sessions `babel-official-8774-20261106`, `babel-official-8773-20261106`
-and `babel-official-8771-20261106`; reverse tunnels are unchanged. Each deployment's
-`.control-20261106/` retains status, events, server logs and terminal receipts.
-`node D:/babel_deployments/official-control-20261106/launch.mjs stop|resume ROOT PORT`
-requests a bounded 900-second drain or resumes startup; an operator STOP suppresses
-scheduled restarts. Server/model preflight is the restart boundary. Completed HTTP
-requests are never replayed. The previous service/browser configuration and patched
-files are backed up in `.runs/remote-denoise-20261106/hotfix/backup`.
-The oldest standby (8771) is patched but operator-stopped after its ASR preflight
-failed with `std::bad_alloc` under GPU memory pressure; do not count it as ready.
-
-Since 2026-12-10 the denoise pool `COORDINATOR_BACKEND_URLS=http://127.0.0.1:28774` is served again, by
-`D:/babel_deployments/official-inference-20261210-r5` on local port 8774 through the re-enabled
-`Babel Official GPU Reviewgen Tunnel 0.2.52`. r5 is r4's engine with the Gold 0.4.15 runtime: it denoises
-1–8 lanes with the vocal-guard ZipEnhancer (`zipenhancer-v3-vocal-2026-12-10-r1`) and serves no timing or
-drafting. The coordinator accepts only that model, from volunteers and from official engines; r4 (Gold 0.4.11,
-`zipenhancer-webgpu-2026-10-09-r1`) is stopped with a persistent `STOP` and no longer matches. Control:
-`node D:/babel_deployments/official-control-20261106/launch.mjs stop|resume D:/babel_deployments/official-inference-20261210-r5 8774`
-(psmux session `babel-official-8774-20261106`, receipts in its `.control-20261106/`). No scheduled task
-starts the engine: after a reboot it stays down until `resume`, and the coordinator falls back to volunteers.
-After a worker crash or RPC timeout its `/health` stays `ok:false` until `stop` and `resume`. The three older
-deployments accept exactly two lanes and answer 422 to anything else, which the coordinator does not retry
-through the swarm; they are out of the pool and must not be put back.
-
-Home maintenance upgraded the pinned driver to NVIDIA 615.71.09 open-kernel DKMS, preserved kernel 6.12.95 and the VPN module, and rebooted successfully. CfT 157.0.8097.0 exposes hardware `shader-f16` without a bypass. Desktop/Sunshine, the old Docker GPU service and tunnels were restored before a later host/network outage. Rollback packages, initramfs/config backups and the stopped pre-migration browser profile are retained under `/var/backups/babel-nvidia-20261011`.
-
-Functional preflight and public-sample HTTP inference passed on home, but its enhanced waveform still differs from the Windows reference by 4.565% relative RMS error; a quiet input and silent-tail case also differ. All 54 deployed core files, 424 generated shaders and 541 uploaded weight/input buffers matched across platforms. The numerical cause is not yet established; do not equate adapter availability or HTTP 200 with acceptance, weaken validators, or add port 38770 to the pool. Direct, relay and private SSH routes subsequently became unreachable, and the operator deferred further home work until physical/network access is restored.
-
-Those home waveform measurements used the older mixed-precision graph. They neither validate nor reject the new single-pass FP32 primary: home must be reconnected and independently revalidated before it is admitted again.
-
-
+The official engine tier is being retired. As of 2026-12-11, `COORDINATOR_BACKEND_URLS` still lists one official denoise engine (`official-inference-20261210-r5` through a reverse tunnel on port 28774) and `COORDINATOR_E2E_BACKEND_URLS` lists port 28779, where nothing listens. Emptying both makes the coordinator swarm-only.
 
 ## Linux: Docker
 
