@@ -86,7 +86,8 @@ async def test_invalid_upload_never_reaches_rpc_and_cleans_workspace(backend, mo
     if fault == "clock":
         body["tracks"][0]["frameCount"] += 1
     if fault == "model":
-        body["model"]["sha256"] = "b" * 64
+        # Another client build of the same model is served (C-ENHANCE-1); another source graph is not.
+        body["model"]["sourceGraphSha256"] = "b" * 64
     upload = parts(body)
     if fault == "missing":
         upload.pop()

@@ -18,7 +18,9 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from functools import cached_property
 import hashlib
+import ipaddress
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -62,6 +64,17 @@ WORKER_BODY_BYTES = 16 * 1024 * 1024
 DEFAULT_LEASE_BYTES = 64 * 1024
 ACCESS_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
 RECENT_WORKER_POLL_SECONDS = 3.0
+# Idle volunteers poll every 3 s; one silent for this long is not counted on to take a queued denoise job.
+VOLUNTEER_AT_HAND_SECONDS = 10.0
+# How often a denoise job waiting past queue_seconds checks that such a volunteer is still there.
+QUEUE_RECHECK_SECONDS = 5.0
+# One denoise request tries at most this many volunteers.
+ENHANCE_ATTEMPTS = 3
+# A volunteer is banned from denoising at this many failures in a row on work another volunteer completed.
+BAN_STRIKES = 2
+BAN_MAX_SECONDS = 24 * 60 * 60.0
+# uvicorn's configured logger: these lines land in the service log beside the access log.
+log = logging.getLogger("uvicorn.error")
 # Coordinator-to-trusted-backend calls; request-scoped calls add X-Babel-Request-Id.
 BACKEND_HEADERS = {**RELEASE_HEADERS, "X-Babel-Local-Engine": "1"}
 T = TypeVar("T")
@@ -97,6 +110,9 @@ POSITIVE_ENV = {
     "max_audio_seconds": "COORDINATOR_MAX_AUDIO_SECONDS",
     "queue_seconds": "COORDINATOR_QUEUE_SECONDS",
     "lease_seconds": "COORDINATOR_LEASE_SECONDS",
+    "enhance_queue_seconds": "COORDINATOR_ENHANCE_QUEUE_SECONDS",
+    "lease_silence_seconds": "COORDINATOR_LEASE_SILENCE_SECONDS",
+    "ban_seconds": "COORDINATOR_BAN_SECONDS",
     "worker_idle_seconds": "COORDINATOR_WORKER_IDLE_SECONDS",
     "backend_timeout_seconds": "COORDINATOR_BACKEND_TIMEOUT_SECONDS",
     "request_timeout_seconds": "COORDINATOR_REQUEST_SECONDS",
@@ -117,7 +133,13 @@ class CoordinatorSettings:
     max_inflight_requests: int = 8
     max_audio_seconds: float = 4 * 60 * 60
     queue_seconds: float = 15.0
+    # Denoise jobs wait this long instead while a volunteer that could take them is registered but busy.
+    enhance_queue_seconds: float = 60.0
     lease_seconds: float = 480.0
+    # A denoise lease with no volunteer request or audio transfer for this long goes back to the queue.
+    lease_silence_seconds: float = 60.0
+    # First denoise ban of a volunteer that keeps failing work others complete; doubles on each repeat.
+    ban_seconds: float = 1800.0
     worker_idle_seconds: float = 45.0
     max_workers: int = 256
     backend_timeout_seconds: float = 900.0
@@ -138,9 +160,9 @@ class CoordinatorSettings:
             raise ValueError("max_request_bytes must exceed two track limits")
         if not 1 <= self.max_inflight_requests <= 64:
             raise ValueError("max_inflight_requests must be between 1 and 64")
-        if min(self.max_audio_seconds, self.queue_seconds, self.lease_seconds,
-               self.worker_idle_seconds, self.backend_timeout_seconds,
-               self.request_timeout_seconds) <= 0:
+        if min(self.max_audio_seconds, self.queue_seconds, self.enhance_queue_seconds, self.lease_seconds,
+               self.lease_silence_seconds, self.ban_seconds, self.worker_idle_seconds,
+               self.backend_timeout_seconds, self.request_timeout_seconds) <= 0:
             raise ValueError("coordinator timeouts must be positive")
         if self.queue_seconds + self.lease_seconds >= self.request_timeout_seconds:
             raise ValueError("request timeout must leave time for official inference and swarm fallback")
@@ -196,6 +218,16 @@ def _access_token(request: Request, *, required: bool = True) -> str | None:
             return None
         raise HTTPException(401, "timing bearer token is required")
     return token
+
+
+def _public_address(request: Request) -> str | None:
+    """The volunteer's address as the proxy reports it, or None unless it is a public one: a loopback or
+    private address is the proxy itself, and a ban on it would cover every volunteer behind it."""
+    try:
+        address = ipaddress.ip_address(request.client.host if request.client else "")
+    except ValueError:
+        return None
+    return str(address) if address.is_global else None
 
 
 class TaskBody(BaseModel):
@@ -285,6 +317,16 @@ def _timing_key(task_id: str, token: str) -> tuple[str, str]:
 
 def _remaining(deadline: float) -> float:
     return max(0.0, deadline - time.monotonic())
+
+
+def _behind(progress: EnhancementProgress, shown: EnhancementProgress) -> bool:
+    """Whether the owner's client, having seen ``shown``, would reject ``progress`` as a regression."""
+    ranks = ("loading-model", "enhancing", "encoding")
+    return progress.trackIndex < shown.trackIndex or (progress.trackIndex == shown.trackIndex and (
+        progress.completedChunks < shown.completedChunks
+        or (shown.totalChunks > 0 and progress.totalChunks != shown.totalChunks)
+        or ranks.index(progress.phase) < ranks.index(shown.phase)
+    ))
 
 
 async def until_disconnect(request: Request, work: Coroutine[object, object, T], detail: str) -> T:
@@ -442,6 +484,10 @@ class Worker:
     last_poll: float | None = None
     throughput: dict[str, float] = field(default_factory=dict)
     e2e_model: E2EModel | LegacyE2EModel | None = None
+    # What a denoise record follows across re-registration: the public address the proxy reports; where
+    # there is none (the address is the proxy's own) the client instance, else this registration alone.
+    # A client id by itself is no proof: every volunteer sees the ids of the owners it works for.
+    identity: str = field(default_factory=lambda: f"worker:{uuid.uuid4()}")
 
     def accepts(self, job: Job) -> bool:
         return job.operation in self.operations and (
@@ -454,6 +500,25 @@ class Worker:
                 and (not self.client_id or self.client_id != job.payload.clientId)
             )
         ) and job.lease_response_bytes <= self.max_lease_bytes
+
+
+@dataclass(frozen=True)
+class Failure:
+    """A volunteer that failed a lease of a job, and when (monotonic)."""
+    worker_id: str
+    identity: str
+    at: float
+
+
+@dataclass
+class Standing:
+    """One volunteer identity's denoise record: failures in a row on work another volunteer then completed."""
+    strikes: int = 0
+    bans: int = 0
+    banned_until: float = 0.0
+    # Monotonic time of its last completed denoise job; failures before it no longer count.
+    succeeded: float = float("-inf")
+    updated: float = 0.0
 
 
 @dataclass
@@ -479,6 +544,11 @@ class Job:
     phase: Literal["queued", "running"] = "queued"
     owner_digest: str | None = None
     progress: EnhancementProgress | E2EProgress | None = None
+    # The current lessee's own progress chain; ``progress`` is what the owner sees and never moves backwards.
+    lease_progress: EnhancementProgress | None = None
+    # Monotonic time of the lessee's last request or audio transfer.
+    lease_seen: float | None = None
+    failures: list[Failure] = field(default_factory=list)
     output_paths: dict[str, Path] = field(default_factory=dict)
     io_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     io_task: asyncio.Task | None = None
@@ -551,6 +621,7 @@ class Coordinator:
         self.completed: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
         self.inflight = 0
         self.backend_throughput: dict[str, dict[str, float]] = {}
+        self.standings: dict[str, Standing] = {}
 
     def prune(self) -> None:
         now = time.monotonic()
@@ -562,6 +633,10 @@ class Coordinator:
             if expiry > now and len(self.completed) <= 1024:
                 break
             self.completed.popitem(last=False)
+        for identity, standing in tuple(self.standings.items()):
+            # Bounded memory: a record untouched for a day after any ban ended is forgotten.
+            if now - max(standing.updated, standing.banned_until) > BAN_MAX_SECONDS:
+                del self.standings[identity]
 
     def idle_capacity(self, job: Job | None = None) -> bool:
         self.prune()
@@ -576,6 +651,30 @@ class Coordinator:
         )
         return idle > waiting
 
+    def banned(self, worker: Worker) -> bool:
+        standing = self.standings.get(worker.identity)
+        return standing is not None and standing.banned_until > time.monotonic()
+
+    def eligible(self, worker_id: str, worker: Worker, job: Job) -> bool:
+        """Whether this volunteer may lease the job: capable of it and, for denoising, neither banned
+        nor one that already failed this job (under this registration or an earlier one)."""
+        if not worker.accepts(job):
+            return False
+        return job.operation != "enhance" or not (self.banned(worker) or any(
+            failure.worker_id == worker_id or failure.identity == worker.identity for failure in job.failures
+        ))
+
+    def volunteer_at_hand(self, job: Job) -> bool:
+        """Whether a volunteer that may lease the job is busy with other work or polled moments ago."""
+        now = time.monotonic()
+        return any(
+            self.eligible(worker_id, worker, job) and (
+                worker.job_id is not None
+                or (worker.last_poll is not None and now - worker.last_poll <= VOLUNTEER_AT_HAND_SECONDS)
+            )
+            for worker_id, worker in self.workers.items()
+        )
+
     def prefers_other_worker(self, worker: Worker, job: Job, now: float) -> bool:
         current = worker.throughput.get(job.operation, 0.0)
         return any(
@@ -584,8 +683,8 @@ class Coordinator:
             and candidate.last_poll is not None
             and now - candidate.last_poll <= RECENT_WORKER_POLL_SECONDS
             and candidate.throughput.get(job.operation, 0.0) > current
-            and candidate.accepts(job)
-            for candidate in self.workers.values()
+            and self.eligible(candidate_id, candidate, job)
+            for candidate_id, candidate in self.workers.items()
         )
 
     @staticmethod
@@ -602,6 +701,10 @@ class Coordinator:
         worker = self.workers.get(job.worker_id or "")
         if worker is not None and job.lease_started is not None:
             self.record_throughput(worker.throughput, job, time.perf_counter() - job.lease_started)
+        if worker is not None and job.operation == "enhance":
+            # One completed denoise job clears a volunteer's record; its earlier failures stop counting.
+            now = time.monotonic()
+            self.standings[worker.identity] = Standing(succeeded=now, updated=now)
         self.release(job)
         if not job.result.done():
             job.result.set_result(result)
@@ -645,6 +748,88 @@ class Coordinator:
         remaining = min(_remaining(job.lease_deadline or 0), _remaining(deadline))
         return await asyncio.wait_for(asyncio.shield(job.result), timeout=remaining)
 
+    async def enhancement_result(self, job: Job, deadline: float) -> EnhancementResult | None:
+        """Queue a denoise job for volunteers until one completes it. A volunteer that reports an error,
+        uploads a bad result or goes silent loses the lease and the job moves to another volunteer, at most
+        ENHANCE_ATTEMPTS per request. None when the job ran out of volunteers; asyncio.TimeoutError when
+        nobody leases in time or the lease/request deadline passes."""
+        for _ in range(ENHANCE_ATTEMPTS):
+            failures = len(job.failures)
+            self.queue_for_swarm(job)
+            await self.until_leased(job, deadline)
+            result = await self.until_settled(job, deadline)
+            if isinstance(result, EnhancementResult):
+                self.blame(job)
+                return result
+            # Only a volunteer's own failure moves the job on, and only while it is still the owner's
+            # and another volunteer is at hand to take it.
+            if len(job.failures) == failures or self.jobs.get(job.job_id) is not job \
+                    or not self.volunteer_at_hand(job):
+                return None
+            job.result, job.leased = asyncio.get_running_loop().create_future(), asyncio.Event()
+            job.lease_progress = None
+        return None
+
+    async def until_leased(self, job: Job, deadline: float) -> None:
+        """Wait for a volunteer to lease the job: queue_seconds, then up to enhance_queue_seconds for as
+        long as a volunteer that may take it is at hand (busy with other work, or between polls)."""
+        queued = time.monotonic()
+        while not job.leased.is_set():
+            waited = time.monotonic() - queued
+            if waited < self.settings.queue_seconds:
+                pause = self.settings.queue_seconds - waited
+            elif waited < self.settings.enhance_queue_seconds and self.volunteer_at_hand(job):
+                pause = min(self.settings.enhance_queue_seconds - waited, QUEUE_RECHECK_SECONDS)
+            else:
+                raise asyncio.TimeoutError
+            if _remaining(deadline) <= 0:
+                raise asyncio.TimeoutError
+            try:
+                # asyncio.timeout, not wait_for: on Python 3.11 wait_for can swallow the owner's cancellation.
+                async with asyncio.timeout(min(pause, _remaining(deadline))):
+                    await job.leased.wait()
+            except asyncio.TimeoutError:
+                pass
+
+    async def until_settled(self, job: Job, deadline: float) -> object:
+        """The lessee's result, or None once it failed or stayed silent for lease_silence_seconds;
+        asyncio.TimeoutError at the lease or request deadline."""
+        while not job.result.done():
+            now = time.monotonic()
+            limit = min(job.lease_deadline or 0.0, deadline) - now
+            if limit <= 0:
+                raise asyncio.TimeoutError
+            quiet = (job.lease_seen or now) + self.settings.lease_silence_seconds - now
+            if quiet <= 0:
+                self.fault(job, job.lease_token, f"silent for {self.settings.lease_silence_seconds:g} s")
+                break
+            try:
+                async with asyncio.timeout(min(limit, quiet)):
+                    await asyncio.shield(job.result)
+            except asyncio.TimeoutError:
+                pass
+        return job.result.result() if job.result.done() else None
+
+    def blame(self, job: Job) -> None:
+        """Another volunteer completed the job, so its earlier failures were the volunteers' fault, not the
+        job's: each identity that failed it since its own last completed job takes one strike, and
+        BAN_STRIKES in a row ban it from denoising for ban_seconds, doubled on each repeat until one of
+        its jobs succeeds."""
+        now = time.monotonic()
+        for identity, failed in {failure.identity: failure.at for failure in job.failures}.items():
+            standing = self.standings.setdefault(identity, Standing())
+            if failed <= standing.succeeded:
+                continue  # it completed a job since, or it is the volunteer that completed this one
+            standing.strikes += 1
+            standing.updated = now
+            if standing.strikes >= BAN_STRIKES:
+                standing.strikes = BAN_STRIKES - 1
+                standing.bans += 1
+                seconds = min(self.settings.ban_seconds * 2 ** (standing.bans - 1), BAN_MAX_SECONDS)
+                standing.banned_until = now + seconds
+                log.warning("denoise volunteer %s banned for %.0f s: it keeps failing jobs other volunteers complete",
+                            identity, seconds)
+
     def release(self, job: Job) -> None:
         worker = self.workers.get(job.worker_id or "")
         if worker is not None and worker.job_id == job.job_id:
@@ -660,6 +845,29 @@ class Coordinator:
         if not job.result.done():
             job.result.set_result(None)
         job.leased.set()  # Wake queued enhancement on cancellation/failure too.
+
+    def holds(self, job: Job, lease_token: str | None) -> bool:
+        """Whether ``lease_token`` is still the job's lease."""
+        return (job.lease_token is not None and lease_token is not None
+                and secrets.compare_digest(job.lease_token, lease_token))
+
+    def fault(self, job: Job, lease_token: str | None, reason: str) -> bool:
+        """The lessee failed this lease (error, bad result or silence): record who and why, then fail the
+        attempt. False, and nothing changes, when ``lease_token`` is no longer the job's lease."""
+        if not self.holds(job, lease_token):
+            return False
+        worker_id = job.worker_id or ""
+        worker = self.workers.get(worker_id)
+        identity = worker.identity if worker is not None else f"worker:{worker_id}"
+        job.failures.append(Failure(worker_id, identity, time.monotonic()))
+        log.warning("volunteer %s failed %s job %s: %s", identity, job.operation, job.job_id,
+                    " ".join(reason[:1000].split())[:300])
+        transfer = job.io_task
+        self.fail(job)
+        if transfer is not None and transfer is not asyncio.current_task():
+            # Its download or upload, moving or stalled, must not keep the audio from the next volunteer.
+            transfer.cancel()
+        return True
 
     def finish(self, job: Job, *, completed: bool) -> None:
         self.release(job)
@@ -996,7 +1204,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         return status
 
     @service.post("/v1/workers/register")
-    async def register(body: RegisterBody) -> dict[str, str]:
+    async def register(body: RegisterBody, request: Request) -> dict[str, str]:
         operations, e2e_model = tuple(body.operations), body.e2eModel
         if isinstance(e2e_model, LegacyE2EModel):
             if e2e_model == resolved.e2e_legacy_model:
@@ -1015,12 +1223,15 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             raise HTTPException(503, "coordinator worker registry is full", headers={"Retry-After": "5"})
         worker_id = str(uuid.uuid4())
         token = secrets.token_urlsafe(32)
+        address = _public_address(request)
         state.workers[worker_id] = Worker(
             token, time.monotonic(), operations=operations,
             enhancement_model=body.enhancementModel,
             max_lease_bytes=body.maxLeaseBytes,
             client_id=body.clientId,
             e2e_model=e2e_model,
+            identity=(f"ip:{address}" if address else f"client:{body.clientId}" if body.clientId
+                      else f"worker:{worker_id}"),
         )
         return {"workerId": worker_id, "token": token}
 
@@ -1036,7 +1247,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             if job is None or job.result.done():
                 state.waiting.remove(job_id)
                 continue
-            if not worker.accepts(job) or state.prefers_other_worker(worker, job, worker.last_seen):
+            if not state.eligible(body.workerId, worker, job) or state.prefers_other_worker(worker, job, worker.last_seen):
                 continue
             state.waiting.remove(job_id)
             worker.job_id = job.job_id
@@ -1044,6 +1255,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             job.lease_token = secrets.token_urlsafe(32)
             job.lease_deadline = time.monotonic() + resolved.lease_seconds
             job.lease_started = time.perf_counter()
+            job.lease_seen = worker.last_seen
             job.phase = "running"
             job.leased.set()
             return JSONResponse(job.lease_payload(job.lease_token))
@@ -1058,6 +1270,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         if job.lease_deadline is None or time.monotonic() >= job.lease_deadline:
             state.fail(job)
             raise HTTPException(404, "job lease expired")
+        job.lease_seen = time.monotonic()
         return job
 
     @asynccontextmanager
@@ -1078,9 +1291,14 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             self.job, self.lease_token = job, lease_token
 
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            async def sending(message: Message) -> None:
+                await send(message)
+                if self.job.lease_token == self.lease_token:
+                    self.job.lease_seen = time.monotonic()  # a download that still moves is not silence
+
             # Cleanup must not remove an input while a worker download holds it open.
             async with lease_io(self.job, self.lease_token):
-                await super().__call__(scope, receive, send)
+                await super().__call__(scope, receive, sending)
 
     def lease_bearer(request: Request) -> str:
         authorization = request.headers.get("authorization", "")
@@ -1125,10 +1343,14 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         if not isinstance(body.progress, EnhancementProgress):
             raise HTTPException(422, "enhancement progress has the wrong schema")
         try:
-            body.progress.validate_update(job.payload, job.progress)
+            body.progress.validate_update(job.payload, job.lease_progress)
         except ValueError as exc:
             raise HTTPException(422, "invalid or regressing enhancement progress") from exc
-        job.progress = body.progress
+        job.lease_progress = body.progress
+        # The owner's client rejects progress that moves backwards, and a volunteer that takes a job over
+        # starts again: the owner keeps the furthest point until the new volunteer passes it.
+        if not isinstance(job.progress, EnhancementProgress) or not _behind(body.progress, job.progress):
+            job.progress = body.progress
         return {"ok": True}
 
     @service.post("/v1/jobs/{job_id}/complete")
@@ -1142,35 +1364,53 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             # Serialize result writers with downloads and cancellation cleanup.
             async with lease_io(job, lease_token):
                 try:
-                    form = await read_enhancement_multipart(request)
+                    async def receiving() -> Message:
+                        message = await request.receive()
+                        if job.lease_token == lease_token:
+                            job.lease_seen = time.monotonic()  # an upload that still moves is not silence
+                        return message
+
+                    form = await read_enhancement_multipart(Request(request.scope, receiving))
                     try:
                         body, files = parse_enhancement_multipart(form, EnhancementCompleteBody)
                         worker_job(job_id, body)
                         body.result.validate_request(job.payload)
+                        # Each lease writes its own files (an earlier lease, or an official attempt that
+                        # timed out while publishing, may have left some behind); only a completed
+                        # lease's files become the job's result.
+                        outputs: dict[str, Path] = {}
                         for index, (track, metadata) in enumerate(zip(
                             job.payload.tracks, body.result.tracks, strict=True
                         )):
-                            path = job.paths[track.fieldName].parent / f"enhanced-{index}.wav"
+                            path = job.paths[track.fieldName].parent / f"enhanced-{index}-{len(job.failures)}.wav"
                             await copy_enhancement_audio(
                                 files[track.fieldName], path, metadata,
                                 max_bytes=resolved.max_track_bytes,
                                 max_seconds=resolved.max_audio_seconds, output=True,
                             )
-                            job.output_paths[track.fieldName] = path
+                            outputs[track.fieldName] = path
                         # The owner may have disconnected or the lease expired during upload.
                         worker_job(job_id, body)
+                        job.output_paths = outputs
                         state.succeed(job, body.result)
                     finally:
                         await form.close()
                 except HTTPException as exc:
                     if exc.status_code not in (401, 403, 404):
-                        state.fail(job)
+                        state.fault(job, lease_token, f"completion refused: HTTP {exc.status_code} {exc.detail}")
                     raise
                 except (ValueError, ValidationError) as exc:
-                    state.fail(job)
+                    state.fault(job, lease_token, "result does not match the request")
                     raise HTTPException(422, "worker result does not match the request") from exc
+                except OSError:
+                    # The coordinator's own disk, not the volunteer: this attempt fails with nobody on record.
+                    if state.holds(job, lease_token):
+                        state.fail(job)
+                    raise
                 except BaseException:
-                    state.fail(job)
+                    # Also reached when this upload is cancelled after the job moved on: a lease that is
+                    # no longer the job's must not fail the next volunteer's attempt.
+                    state.fault(job, lease_token, "completion upload did not finish")
                     raise
             return {"ok": True}
         check_content_length(request, WORKER_BODY_BYTES)
@@ -1180,15 +1420,15 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
             raise HTTPException(422, "invalid worker completion") from exc
         job = worker_job(job_id, body)
         if body.error is not None:
-            state.fail(job)
+            state.fault(job, body.leaseToken, f"volunteer error: {body.error}")
             return {"ok": True}
         if job.operation == "enhance":
-            state.fail(job)
+            state.fault(job, body.leaseToken, "completion without WAVs")
             raise HTTPException(422, "enhancement requires multipart WAV completion")
         try:
             result = _validated_result(job, body.result, resolved.require_current_release)
         except (ValidationError, ValueError) as exc:
-            state.fail(job)
+            state.fault(job, body.leaseToken, "result does not match the request")
             raise HTTPException(422, "worker result does not match the request") from exc
         state.succeed(job, result)
         return {"ok": True}
@@ -1198,7 +1438,7 @@ def create_app(settings: CoordinatorSettings | None = None, client: httpx.AsyncC
         if result is not None:
             return result
         try:
-            result = await state.swarm_result(job, deadline)
+            result = await state.enhancement_result(job, deadline)
         except asyncio.TimeoutError as exc:
             raise HTTPException(
                 503, "No matching WebGPU volunteer completed enhancement in time. Originals are unchanged; try again later.",

@@ -2,13 +2,15 @@
 
 ## Current official WebGPU runtime
 
-The current release uses the shared browser GigaAM/C-denoise runtime for L0 and the packaged ZipEnhancer GPU runtime for denoising. Build/package it from Gold Drafting and follow the [current-release deployment guide](../gold-drafting-extension/deploy/inference-release/README.md). Install `requirements-webgpu.lock` and the pinned Playwright package, preserve a dedicated Chromium profile, and set `LOCAL_ENGINE_RUNTIME=c-denoise-webgpu` plus `LOCAL_ENGINE_REQUIRE_CURRENT_RELEASE=1`. Startup must pass real hardware inference for both capabilities; software adapters and CPU neural fallback are rejected.
+The current release uses the shared browser GigaAM/C-denoise runtime for L0 and the packaged ZipEnhancer GPU runtime for denoising. Build/package it from Gold Drafting and follow the [current-release deployment guide](../gold-drafting-extension/deploy/inference-release/README.md). Install `requirements-webgpu.lock` and the pinned Playwright package, preserve a dedicated Chromium profile, and set `LOCAL_ENGINE_RUNTIME=c-denoise-webgpu` plus `LOCAL_ENGINE_REQUIRE_CURRENT_RELEASE=1`. Startup proves ZipEnhancer on hardware WebGPU by enhancing two generated lanes through the request path (CONTRACTS.md C-ENHANCE-2); it loads no speech model and needs no network. Timing and drafting are served only when the `model-release.json` packaged beside the worker is this release; a runtime packaged for another speech model (every Gold build since 0.3.x) denoises 1–8 lanes and answers `/v1/transcribe` and `/v1/draft` with 503. Software adapters and CPU neural fallback are rejected. `scripts/Smoke-Enhance-WebGPU.py --base-url … --audio … --report …` posts real 1-, 2-, 3- and 8-lane `/v1/enhance` requests with a foreign client build and checks every returned lane.
 
 The Docker, `Start-Windows.ps1`, and `Start-Mac.sh` instructions below describe the legacy GigaAM/SBERT stack, not this release. Use `Start-WebGPU.ps1` for the current Windows deployment. The public coordinator needs only `requirements-coordinator.txt`, never model weights, Chromium, or a GPU.
 
-All uncached operations try official services before the volunteer swarm. Official enhancement first checks `/health` for the exact model ID, implementation SHA, source-graph SHA, and hardware provider; ASR-only endpoints receive no enhancement audio. Returned pairs are bounded and checked for source identity, order, clocks, canonical WAVs and digests before release. Original/output temporary files live only through the request/response; the requester retains its existing one-pair cache.
+All uncached operations try official services before the volunteer swarm. Official enhancement checks the model ID, source-graph identity and hardware provider before uploading audio; client and backend implementation fingerprints may differ. The engine verifies the returned implementation fingerprint against its own prepared capability, not the client's build. Returned pairs remain bounded and checked for source identity, order, clocks, canonical WAVs and digests before release. Original/output temporary files live only through the request/response; the requester retains its existing one-pair cache.
 
 Successful validated work updates an in-memory per-operation throughput average (audio seconds per elapsed second, or draft tokens per second; 75% previous / 25% newest). Official endpoints use that ranking, retaining configured order for equal/unmeasured capacity. Swarm polls prefer a strictly faster compatible idle worker that polled within three seconds; unavailable, busy, stale, undersized, wrong-model and same-client workers cannot block another eligible worker. No client-declared GPU speed is trusted.
+
+Denoise leases are supervised (CONTRACTS.md C-VOLUNTEER-1…4). A volunteer that reports an error, uploads a bad result, or makes no request and moves no audio for `COORDINATOR_LEASE_SILENCE_SECONDS` (default 60) loses the lease, and the job goes to another volunteer that is at hand, at most three per request; past `COORDINATOR_QUEUE_SECONDS` a queued denoise job keeps waiting up to `COORDINATOR_ENHANCE_QUEUE_SECONDS` (default 60) while such a volunteer is at hand. A volunteer that fails two jobs in a row which another volunteer then completes gets no denoise leases for `COORDINATOR_BAN_SECONDS` (default 1800, doubling per repeat up to 24 h, cleared by one completed job); the record follows the public address the proxy reports, lives in memory only, and never applies to timing or drafting. The service log records every failed lease with the volunteer's own error text (`volunteer … failed enhance job …`) and every ban (`denoise volunteer … banned for … s`).
 
 Worker registration is bounded: `COORDINATOR_MAX_WORKERS` (default 256) caps registered workers after idle workers are pruned; further registrations return HTTP 503 with `Retry-After`.
 
@@ -21,11 +23,38 @@ The finite owner deadline reserves up to the configured swarm queue-plus-lease d
 | Windows combined L0 + single-pass FP32 ZipEnhancer 0.2.52 | `Babel Official GPU Engine 0.2.52`, `Babel Official GPU Reviewgen Tunnel 0.2.52` | 8774 / 28774 | Verified FP32 primary; no numerical retry or duplicate recovery assets |
 | Windows combined L0 + ZipEnhancer 0.2.51 | `Babel Official GPU Engine 0.2.51`, `Babel Official GPU Reviewgen Tunnel 0.2.51` | 8773 / 28773 | Verified inference with protocol-compatible local recovery progress |
 | Withdrawn 0.2.50 combined service | `Babel Official GPU Engine 0.2.50`, `Babel Official GPU Reviewgen Tunnel 0.2.50` | 8772 / 28772 | Retained for rollback; excluded from the active pool |
-| Previous combined 0.2.49 service | `Babel Official GPU Engine`, `Babel Official GPU Reviewgen Tunnel` | 8771 / 28771 | Retained for the previous model hash during rollout |
+| Previous combined 0.2.49 service | `Babel Official GPU Engine`, `Babel Official GPU Reviewgen Tunnel` | 8771 / 28771 | Compatibility-patched; operator-stopped after GPU-memory preflight failure |
 | Previous ASR-only service | Existing service/tunnel retained | public 28770 | Retained for rollback; excluded from the active pool |
 | Home combined service | `babel-official-inference.service`, `babel-official-inference-tunnel.service` | 8769 / 38770 | Inference stopped/disabled and excluded pending numerical validation |
 
 The active public pool is `COORDINATOR_BACKEND_URLS=http://127.0.0.1:28774,http://127.0.0.1:28773,http://127.0.0.1:28771`: the new FP32 primary, the progress-safe previous version, and the published previous-model service. Withdrawn/duplicate official routes are not charged a share of the attempt budget. The coordinator service/drop-in is `babel-cdenoise-r2-coordinator.service`; its timing cache is preserved. Current Windows files are in `D:/babel_deployments/official-inference-20261012-r3`; older services/directories and versioned donors remain intact during rollout. The primary-FP32 model hash is `e49ff4eddca319ade69d7c34f10f5c67dab8bd39060b273fb070edd107fa5bbc`. ZipEnhancer itself no longer requires `shader-f16`; the combined GigaAM/C-denoise service still does. The 0.2.51 Store review is not replaced by this root-fix preparation.
+
+The 2026-11-06 compatibility hotfix removes obsolete client-build fingerprint equality
+from the three official engine deployments without changing their model assets.
+Their existing scheduled engine tasks now launch the actual workloads in
+`psmux` sessions `babel-official-8774-20261106`, `babel-official-8773-20261106`
+and `babel-official-8771-20261106`; reverse tunnels are unchanged. Each deployment's
+`.control-20261106/` retains status, events, server logs and terminal receipts.
+`node D:/babel_deployments/official-control-20261106/launch.mjs stop|resume ROOT PORT`
+requests a bounded 900-second drain or resumes startup; an operator STOP suppresses
+scheduled restarts. Server/model preflight is the restart boundary. Completed HTTP
+requests are never replayed. The previous service/browser configuration and patched
+files are backed up in `.runs/remote-denoise-20261106/hotfix/backup`.
+The oldest standby (8771) is patched but operator-stopped after its ASR preflight
+failed with `std::bad_alloc` under GPU memory pressure; do not count it as ready.
+
+Since 2026-12-10 the denoise pool `COORDINATOR_BACKEND_URLS=http://127.0.0.1:28774` is served again, by
+`D:/babel_deployments/official-inference-20261210-r5` on local port 8774 through the re-enabled
+`Babel Official GPU Reviewgen Tunnel 0.2.52`. r5 is r4's engine with the Gold 0.4.15 runtime: it denoises
+1–8 lanes with the vocal-guard ZipEnhancer (`zipenhancer-v3-vocal-2026-12-10-r1`) and serves no timing or
+drafting. The coordinator accepts only that model, from volunteers and from official engines; r4 (Gold 0.4.11,
+`zipenhancer-webgpu-2026-10-09-r1`) is stopped with a persistent `STOP` and no longer matches. Control:
+`node D:/babel_deployments/official-control-20261106/launch.mjs stop|resume D:/babel_deployments/official-inference-20261210-r5 8774`
+(psmux session `babel-official-8774-20261106`, receipts in its `.control-20261106/`). No scheduled task
+starts the engine: after a reboot it stays down until `resume`, and the coordinator falls back to volunteers.
+After a worker crash or RPC timeout its `/health` stays `ok:false` until `stop` and `resume`. The three older
+deployments accept exactly two lanes and answer 422 to anything else, which the coordinator does not retry
+through the swarm; they are out of the pool and must not be put back.
 
 Home maintenance upgraded the pinned driver to NVIDIA 615.71.09 open-kernel DKMS, preserved kernel 6.12.95 and the VPN module, and rebooted successfully. CfT 157.0.8097.0 exposes hardware `shader-f16` without a bypass. Desktop/Sunshine, the old Docker GPU service and tunnels were restored before a later host/network outage. Rollback packages, initramfs/config backups and the stopped pre-migration browser profile are retained under `/var/backups/babel-nvidia-20261011`.
 

@@ -24,8 +24,8 @@ from starlette.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 
-MODEL_ID = "zipenhancer-webgpu-2026-10-09-r1"
-SOURCE_GRAPH_SHA256 = "2f18c8f7ff10a2702d6243ce1230db9e73e6804dd6cd7b20d8e191ee06924016"
+MODEL_ID = "zipenhancer-v3-vocal-2026-12-10-r1"
+SOURCE_GRAPH_SHA256 = "36118dc88e6d8f3ade68f2f5920b600f99df2fcb78664a7871c585177fcf0d1b"
 AUDIO_CHUNK_BYTES = 512 * 1024
 COPY_BYTES = 1024 * 1024
 PAYLOAD_BYTES = 64 * 1024
@@ -47,9 +47,9 @@ class EnhancementSchema(BaseModel):
 
 
 class EnhancementModel(EnhancementSchema):
-    id: Literal["zipenhancer-webgpu-2026-10-09-r1"]
+    id: Literal["zipenhancer-v3-vocal-2026-12-10-r1"]
     sha256: Sha256
-    sourceGraphSha256: Literal["2f18c8f7ff10a2702d6243ce1230db9e73e6804dd6cd7b20d8e191ee06924016"]
+    sourceGraphSha256: Literal["36118dc88e6d8f3ade68f2f5920b600f99df2fcb78664a7871c585177fcf0d1b"]
 
 
 class TrackIdentity(EnhancementSchema):
@@ -109,7 +109,7 @@ class EnhancementTrackMetadata(TrackIdentity):
 
 
 class EnhancementResult(EnhancementSchema):
-    model: Literal["zipenhancer-webgpu-2026-10-09-r1"]
+    model: Literal["zipenhancer-v3-vocal-2026-12-10-r1"]
     modelSha256: Sha256
     tracks: list[EnhancementTrackMetadata] = Field(min_length=1, max_length=MAX_TRACKS)
 
