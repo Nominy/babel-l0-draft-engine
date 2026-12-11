@@ -56,42 +56,28 @@ descriptor (swarm model protocol v2) with these exact fields:
 Take every value from the shipped Gold `model-release.json` (or the release's
 `manifest.json`). `llm: null` configures a timing-only coordinator that never drafts.
 
-Optionally, `COORDINATOR_E2E_LEGACY_MODEL_FILE` names a protocol-v1 descriptor
-(`babel-shared-e2e-webgpu-v1`: `release`, the five acoustic hashes and
-`decoderSha256`, i.e. the previous deployment's `e2e-model.json`, such as the v4g
-release). That release is served **for timing only**, to clients that negotiate it
-(Gold < 0.4.2), so a release cutover does not interrupt their remote timestamps.
-
 Operation policy:
 
 | Operation | Release | Leased to | Result must prove |
 |---|---|---|---|
 | `e2e-transcribe` (timing) | current (v2) | workers whose descriptor matches the release's acoustic identity (`llm` may be `null`) | CTC timing words (`pipeline: shared-encoder-learned-rows-v1`, `models.e2e.llm: false`) |
 | `e2e-draft` (drafting) | current (v2) | only workers whose descriptor equals the configured one **including `llm`** | LLM row text (`pipeline: shared-encoder-learned-rows-llm-v1`, `decodeConfigSha256` = `llm.textDecoderSha256`, LLM execution evidence, the timed audio's `pcmSha256`), and rows that are Gold's rendering of it: a whole learned row is exactly its LLM text; a preserved interval has exactly the word characters of the LLM words whose midpoints fall inside it (markup ignored) |
-| `e2e-transcribe` (timing) | legacy (v1) | only donors whose v1 descriptor equals the legacy one; they register timing-only | its CTC timing records (`decodeConfigSha256` = `decoderSha256`, `llm: false`) |
-| `e2e-draft` (drafting) | legacy (v1) | never | every draft request negotiating it answers 426 `llm-drafting-required` |
 
-Registration rejects a different v2 descriptor (426). Other protocol-v1 descriptors
-(CTC-text donors of a release that is not configured) are retired: such donors keep
-their other operations (enhancement), never time or draft, and are refused (426)
-when they offer nothing else. Jobs never cross releases. No path drafts with CTC text.
+Registration rejects any other descriptor (426 for another v2 release, 422 for another protocol). Jobs never cross
+releases. No path drafts with CTC text.
 
 ```text
 COORDINATOR_E2E_MODEL_FILE=/opt/babel/shared-e2e-model.json
-COORDINATOR_E2E_LEGACY_MODEL_FILE=/opt/babel/shared-e2e-legacy-model.json   # optional, timing only
 ```
 
 Configure the coordinator before distributing new donors.
 
-`GET /v1/e2e/capabilities` describes the release named by `X-Babel-E2E-Release`
-(426 if it is not served). Without that header (Gold < 0.4.2) it describes the
-first ready of the legacy release, then the current one. It answers 503 unless an
-idle timing donor is available for the described release. Its top-level fields describe that release's timing (`llm: false`,
-as pre-0.4.2 clients parse); `operations` reports each of its operations:
+`GET /v1/e2e/capabilities` describes the served release (426 when `X-Babel-E2E-Release` names another). It
+answers 503 unless an idle timing donor is available. Its top-level fields describe the release's timing
+(`llm: false`); `operations` reports each operation:
 `{"e2e-transcribe": {"ready", "llm": false}, "e2e-draft": {"ready", "llm": true,
-"textDecoder": {…}}}`, where drafting is ready only while an idle LLM donor exists
-(never for the legacy release). `releases` maps every served release to its
-`operations`.
+"textDecoder": {…}}}`, where drafting is ready only while an idle LLM donor exists. `releases` maps the
+served release to its `operations`.
 
 `POST /v1/e2e/transcribe` accepts one to eight declared mono Original WAVs (`audio:1` … `audio:N`); the learned row head reads one peer lane, so three or more lanes require `multiPeer: "silent"` (each lane timed alone) or `"loudest"` (experimental per-frame loudest other lane) and are refused with 422 without it. The rule is part of the timing cache key for 3+ lanes only and is passed to volunteer leases; drafts reuse the rule their timing recorded (`models.swarmMultiPeer`). Donors
 verify each upload's SHA-256 and length before inference. The coordinator validates
@@ -101,7 +87,7 @@ owner's cached timing; other Original input of the same owner (an older release,
 re-captured audio such as a lane that was missing before) is re-timed and replaces it.
 
 `POST /v1/e2e/draft` requires `"text": "llm"`. Errors carry a JSON `code` beside
-`detail`: `llm-drafting-required` (426, a client that did not opt in to LLM rows or negotiated the legacy release),
+`detail`: `llm-drafting-required` (426, a client that did not opt in to LLM rows),
 `no-llm-drafting-capacity` (503, no idle LLM donor), `original-audio-required`
 (428, no cached LLM row text yet: re-send as multipart `payload` with `tracks` plus
 the timed `audio:N` Original WAVs), `original-audio-lane-missing` (409, the re-send

@@ -31,13 +31,6 @@ Guarded by:
 - `tests/test_e2e_swarm.py` — `test_contract_C_SWARM_1_timing_only_worker_times_but_drafting_gets_typed_no_capacity`
 - `tests/test_e2e_swarm.py` — `test_contract_C_SWARM_1_drafts_without_llm_text_of_the_timed_audio_are_rejected`
 
-## C-V4G-1 — v4g donors keep timing for v4g clients
-Volunteers on the v4g release keep timing tasks for v4g clients, never draft, and v4g and current-release work never cross.
-Why: 9fde2cf — v4g donors kept serving older clients after the LLM-only switch.
-Guarded by:
-- `tests/test_e2e_swarm.py` — `test_contract_C_V4G_1_v4g_donor_times_for_v4g_clients_only_and_never_drafts`
-- `tests/test_e2e_swarm.py` — `test_contract_C_V4G_1_v4g_and_current_release_work_never_cross`
-
 ## C-RELEASE-1 — Stale timing is recomputed, not served
 Timing cached under an older release, or that the enforced release would reject, is recomputed with the current model instead of being returned.
 Why: 2f38c13, 9fde2cf — cached timings outlived the release that must produce them.

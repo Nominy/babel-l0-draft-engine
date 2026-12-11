@@ -9,7 +9,7 @@ from pydantic import ValidationError
 import pytest
 
 from l0_draft_engine.coordinator import CoordinatorSettings, create_app
-from l0_draft_engine.e2e_swarm import E2EModel, E2ETrackSpec, E2EUpload, LegacyE2EModel, LlmTextDecoder, input_identity
+from l0_draft_engine.e2e_swarm import E2EModel, E2ETrackSpec, E2EUpload, LlmTextDecoder, input_identity
 from l0_draft_engine.inference_release import RELEASE_ID, RELEASE_HEADERS
 
 LLM = LlmTextDecoder(textDecoderSha256="7" * 64, graphSha256="8" * 64, externalDataSha256="9" * 64,
@@ -25,16 +25,6 @@ REGISTRATION = {"modelBundleSchema": "babel-browser-model-bundle-v3", "protocolV
 TIMING_REGISTRATION = {**REGISTRATION, "operations": ["e2e-transcribe"], "e2eModel": MODEL.timing().model_dump()}
 ENHANCEMENT_MODEL = {"id": "zipenhancer-v3-vocal-2026-12-10-r1", "sha256": "e" * 64,
                      "sourceGraphSha256": "36118dc88e6d8f3ade68f2f5920b600f99df2fcb78664a7871c585177fcf0d1b"}
-# The v4g release of Gold < 0.4.2 donors, configured as the legacy timing-only release.
-LEGACY = LegacyE2EModel(protocol="babel-shared-e2e-webgpu-v1", release="local-e2e-tag-v4g-2026-10-27-r1",
-    checkpointSha256="c" * 64, graphSha256="d" * 64, sidecarSha256="e" * 64,
-    frontendSha256="f" * 64, segmentationSha256="0" * 64, decoderSha256="6" * 64)
-LEGACY_REGISTRATION = {**REGISTRATION, "e2eModel": LEGACY.model_dump()}  # both operations, as Gold 0.3.x sends
-LEGACY_HEADERS = {**HEADERS, "X-Babel-E2E-Release": LEGACY.release}
-# A CTC-text donor descriptor of a release this coordinator does not serve.
-RETIRED_MODEL = {**LEGACY.model_dump(), "release": "local-e2e-tag-v4f-2026-10-27-r2"}
-
-
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
@@ -64,15 +54,6 @@ def timing(task="task"):
         "release": MODEL.release, "execution": {"provider": "webgpu", "observedNeuralCpuFallback": False,
             "model": MODEL.identity()},
         "e2e": {"audio": "original", "llm": False}}}
-
-
-def legacy_timing(task="task"):
-    value = timing(task)
-    value["tracks"][0]["e2e"].update(releaseId=LEGACY.release, graphSha256=LEGACY.graphSha256,
-                                     decodeConfigSha256=LEGACY.decoderSha256)
-    value["models"]["release"] = LEGACY.release
-    value["models"]["execution"]["model"] = LEGACY.identity()
-    return value
 
 
 def with_peer(value):
@@ -229,20 +210,6 @@ async def test_registration_binds_drafting_to_the_proved_llm_decoder(tmp_path):
                                         "e2e-draft": {"ready": True, "llm": True, "textDecoder": LLM.model_dump()}}
 
 
-def test_v4g_timing_identity_matches_the_previous_deployment_so_its_cached_timings_stay_valid():
-    # The production v4g descriptor and the identity the l0-swarm-20261030-r4 coordinator computes for these inputs.
-    v4g = LegacyE2EModel(protocol="babel-shared-e2e-webgpu-v1", release="local-e2e-tag-v4g-2026-10-27-r1",
-        checkpointSha256="a994736d72867e40f3cafb7e1be9fa5d355cd45cd1a32d13d0d9fc5c8e119818",
-        graphSha256="cbb3aaf88b3ec276dcfbced08c77f3491c145ed71f69a909c231638b48a8510d",
-        sidecarSha256="9f3acf22bc4bef79796fc9d51e89b314912cb6f57e9a3e210c57d7eeba357e5e",
-        frontendSha256="f8d0edd686005ff0b14f890422e659d00e9930bca4c8b90d633a07f8ccfb4d48",
-        segmentationSha256="a590d8a4f52dcefd1141ce2c4902aedcb7c4807f29deb390cd6bd0a2b43f8f5c",
-        decoderSha256="64ce6685f27432ba9873161afd2e8aadeee33e640a73f839c36cbc84d2577c9c")
-    tracks = [E2ETrackSpec(lane="Спикер 1", fieldName="audio:1", sourceSha256="a" * 64, bytes=1234),
-              E2ETrackSpec(lane="speaker-2", fieldName="audio:2", sourceSha256="b" * 64, bytes=4321)]
-    assert input_identity("task-Ж", tracks, v4g) == "cdcf4c59f6ced436bda97acccf6371cc521c4644cfc99c307f6ff9cb7aa65d06"
-
-
 @pytest.mark.anyio
 async def test_contract_C_RELEASE_1_timing_cached_under_an_older_release_is_retimed_with_the_current_model(tmp_path):
     """contract C-RELEASE-1: timing cached under an older release is re-timed with the current model."""
@@ -333,73 +300,6 @@ async def test_contract_C_SWARM_1_timing_only_worker_times_but_drafting_gets_typ
             assert response.json()["code"] == "no-llm-drafting-capacity"
         assert not app.state.coordinator.jobs
         assert (await client.post("/v1/workers/lease", json=worker, headers=RELEASE_HEADERS)).status_code == 204
-
-
-@pytest.mark.anyio
-async def test_contract_C_V4G_1_v4g_donor_times_for_v4g_clients_only_and_never_drafts(tmp_path):
-    """contract C-V4G-1: a v4g donor times for v4g clients only and never drafts."""
-    async with environment(tmp_path, e2e_legacy_model=LEGACY) as (app, client):
-        donor = await register(client, LEGACY_REGISTRATION)
-        assert app.state.coordinator.workers[donor["workerId"]].operations == ("e2e-transcribe",)
-        # Unpinned discovery (Gold < 0.4.2) describes the v4g timing those clients parse; every release is listed.
-        report = (await client.get("/v1/e2e/capabilities")).json()
-        assert (report["release"], report["llm"], report["resources"]) == (
-            LEGACY.release, False, {"e2e/decoder.json": LEGACY.decoderSha256})
-        assert report["releases"] == {
-            LEGACY.release: {"e2e-transcribe": {"ready": True, "llm": False}, "e2e-draft": {"ready": False, "llm": True}},
-            MODEL.release: MODEL.operations(timing=False, drafting=False)}
-        assert (await client.get("/v1/e2e/capabilities", headers={"X-Babel-E2E-Release": MODEL.release})).status_code == 503
-        async with pending(upload(client, release=LEGACY.release)) as request:
-            lease = await next_lease(client, donor)
-            assert lease["payload"]["e2eModel"] == LEGACY.model_dump()
-            assert (await complete(client, donor, lease, legacy_timing())).status_code == 200
-            assert (await request).json()["models"]["release"] == LEGACY.release
-        assert (await client.post("/v1/e2e/timing/lookup", headers=LEGACY_HEADERS, json={"taskId": "task"})).status_code == 200
-        for body in ({"taskId": "task"}, {"taskId": "task", "text": "llm"}):
-            response = await client.post("/v1/e2e/draft", headers=LEGACY_HEADERS, json=body)
-            assert response.status_code == 426
-            assert response.json()["code"] == "llm-drafting-required"
-        assert not app.state.coordinator.jobs
-        assert (await client.post("/v1/workers/lease", json=donor, headers=RELEASE_HEADERS)).status_code == 204
-
-
-@pytest.mark.anyio
-async def test_contract_C_V4G_1_v4g_and_current_release_work_never_cross(tmp_path):
-    """contract C-V4G-1: v4g and current-release work never cross."""
-    async with environment(tmp_path, e2e_legacy_model=LEGACY) as (_, client):
-        v4g = await register(client, LEGACY_REGISTRATION)
-        current = await register(client)
-        pinned = (await client.get("/v1/e2e/capabilities", headers={"X-Babel-E2E-Release": MODEL.release})).json()
-        assert (pinned["release"], pinned["operations"]["e2e-draft"]["ready"]) == (MODEL.release, True)
-        assert pinned["releases"][LEGACY.release]["e2e-transcribe"]["ready"] is True
-        assert pinned["releases"][LEGACY.release]["e2e-draft"]["ready"] is False
-        async with pending(upload(client)) as request:
-            assert (await client.post("/v1/workers/lease", json=v4g, headers=RELEASE_HEADERS)).status_code == 204
-            lease = await next_lease(client, current)
-            assert (await complete(client, current, lease, timing())).status_code == 200
-            assert (await request).status_code == 200
-        async with pending(upload(client, task="other", release=LEGACY.release)) as request:
-            assert (await client.post("/v1/workers/lease", json=current, headers=RELEASE_HEADERS)).status_code == 204
-            lease = await next_lease(client, v4g)
-            # A v4g result can never pass as current-release timing, nor current timing as v4g.
-            assert (await complete(client, v4g, lease, timing("other"))).status_code == 422
-            assert (await request).status_code == 503
-
-
-@pytest.mark.anyio
-async def test_unserved_ctc_donor_keeps_enhancement_but_never_times_or_drafts(tmp_path):
-    async with environment(tmp_path, queue_seconds=.2, e2e_legacy_model=LEGACY) as (app, client):
-        retired_only = {**REGISTRATION, "e2eModel": RETIRED_MODEL}
-        response = await client.post("/v1/workers/register", json=retired_only, headers=RELEASE_HEADERS)
-        assert response.status_code == 426
-        donor = await register(client, {**retired_only, "operations": ["enhance", "e2e-transcribe", "e2e-draft"],
-                                        "enhancementModel": ENHANCEMENT_MODEL})
-        assert app.state.coordinator.workers[donor["workerId"]].operations == ("enhance",)
-        assert (await client.get("/v1/e2e/capabilities")).status_code == 503
-        async with pending(upload(client)) as request:
-            await asyncio.sleep(.05)
-            assert (await client.post("/v1/workers/lease", json=donor, headers=RELEASE_HEADERS)).status_code == 204
-            assert (await request).status_code == 503
 
 
 @pytest.mark.anyio

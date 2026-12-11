@@ -28,7 +28,7 @@ import re
 import secrets
 import tempfile
 import time
-from typing import Annotated, Literal, TypeVar
+from typing import Literal, TypeVar
 from urllib.parse import quote
 import uuid
 import wave
@@ -46,7 +46,7 @@ from .enhancement import (
     parse_multipart as parse_enhancement_multipart, read_multipart as read_enhancement_multipart,
 )
 from .inference_release import RELEASE_ID, RELEASE, RELEASE_HEADER
-from .e2e_swarm import (E2EModel, E2EPayload, E2EProgress, OPERATIONS as E2E_OPERATIONS, LegacyE2EModel,
+from .e2e_swarm import (E2EModel, E2EPayload, E2EProgress, OPERATIONS as E2E_OPERATIONS,
                         serves as e2e_serves, validate_result as validate_e2e_result, mount_routes as mount_e2e_routes)
 
 
@@ -125,8 +125,6 @@ class CoordinatorSettings:
     cache_max_bytes: int = 4 * 1024**3
     require_current_release: bool = False
     e2e_model: E2EModel | None = None
-    # A protocol-v1 (CTC-text) release kept for timing only, for clients that negotiate it; never drafting.
-    e2e_legacy_model: LegacyE2EModel | None = None
 
     def __post_init__(self) -> None:
         if self.max_track_bytes <= 0 or self.max_request_bytes <= 2 * self.max_track_bytes:
@@ -143,21 +141,16 @@ class CoordinatorSettings:
             raise ValueError("cache_max_bytes must be between 1 byte and 4 GiB")
         if self.max_workers <= 0:
             raise ValueError("max_workers must be positive")
-        if self.e2e_legacy_model is not None and (
-                self.e2e_model is None or self.e2e_legacy_model.release == self.e2e_model.release):
-            raise ValueError("a legacy E2E timing release needs a different current E2E release")
 
     @classmethod
     def from_env(cls) -> CoordinatorSettings:
         defaults = cls()
         model_file = os.environ.get("COORDINATOR_E2E_MODEL_FILE")
-        legacy_file = os.environ.get("COORDINATOR_E2E_LEGACY_MODEL_FILE")
         return cls(
             require_current_release=_flag_env("COORDINATOR_REQUIRE_CURRENT_RELEASE"),
             **{name: _positive_env(env, int(getattr(defaults, name))) for name, env in POSITIVE_ENV.items()},
             cache_dir=Path(os.environ.get("COORDINATOR_CACHE_DIR", defaults.cache_dir)),
             e2e_model=E2EModel.model_validate_json(Path(model_file).read_text()) if model_file else None,
-            e2e_legacy_model=LegacyE2EModel.model_validate_json(Path(legacy_file).read_text()) if legacy_file else None,
         )
 
 
@@ -206,7 +199,7 @@ class RegisterBody(BaseModel):
                                le=WORKER_BODY_BYTES, strict=True)
     operations: list[Literal["enhance", "e2e-transcribe", "e2e-draft"]] = Field(min_length=1, max_length=3)
     enhancementModel: EnhancementModel | None = None
-    e2eModel: Annotated[E2EModel | LegacyE2EModel, Field(discriminator="protocol")] | None = None
+    e2eModel: E2EModel | None = None
 
     @model_validator(mode="after")
     def consistent_capabilities(self) -> RegisterBody:
@@ -416,7 +409,7 @@ class Worker:
     client_id: str | None = None
     last_poll: float | None = None
     throughput: dict[str, float] = field(default_factory=dict)
-    e2e_model: E2EModel | LegacyE2EModel | None = None
+    e2e_model: E2EModel | None = None
     # What a denoise record follows across re-registration: the public address the proxy reports; where
     # there is none (the address is the proxy's own) the client instance, else this registration alone.
     # A client id by itself is no proof: every volunteer sees the ids of the owners it works for.
@@ -837,16 +830,7 @@ def create_app(settings: CoordinatorSettings | None = None) -> FastAPI:
     @service.post("/v1/workers/register")
     async def register(body: RegisterBody, request: Request) -> dict[str, str]:
         operations, e2e_model = tuple(body.operations), body.e2eModel
-        if isinstance(e2e_model, LegacyE2EModel):
-            if e2e_model == resolved.e2e_legacy_model:
-                # The configured legacy release times for clients that negotiate it; CTC-text drafting never.
-                operations = tuple(op for op in operations if op != "e2e-draft")
-            else:
-                # Other CTC-text donors keep their other operations; they never time or draft.
-                operations, e2e_model = tuple(op for op in operations if op not in E2E_OPERATIONS), None
-                if not operations:
-                    raise HTTPException(426, "this Gold version's shared E2E model is retired; update Gold Drafting to volunteer")
-        elif e2e_model is not None and (resolved.e2e_model is None or e2e_model not in (
+        if e2e_model is not None and (resolved.e2e_model is None or e2e_model not in (
                 resolved.e2e_model, resolved.e2e_model.timing())):
             raise HTTPException(426, "coordinator is not configured for this L0 replacement model")
         state.prune()

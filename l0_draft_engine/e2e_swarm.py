@@ -1,12 +1,10 @@
-"""Shared-E2E donor contract and swarm routing, separate from legacy L0 semantics.
+"""Shared-E2E donor contract and swarm routing.
 
 Swarm model protocol v2 (``babel-e2e-swarm-model-v2``), the current release:
 - ``e2e-transcribe`` (timing) is CTC timing words from the release's shared encoder. Any worker whose
   descriptor matches the configured release's acoustic identity may serve it.
 - ``e2e-draft`` (drafting) is LLM row text only. It is leased solely to workers whose descriptor also
   proves the release's LLM text decoder (``llm``), and every result must carry LLM execution evidence.
-Protocol-v1 descriptors (``babel-shared-e2e-webgpu-v1``, CTC-text donors of Gold < 0.4.2) may be configured
-as a legacy *timing-only* release: its donors time for clients that negotiate that release and never draft.
 No path ever drafts with CTC text.
 """
 from __future__ import annotations
@@ -19,7 +17,7 @@ from pathlib import Path
 import re
 import tempfile
 import time
-from typing import Annotated, Literal
+from typing import Literal
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -69,18 +67,19 @@ class LlmTextDecoder(BaseModel):
     vocabSha256: str = Field(pattern=SHA)         # lfm3/lfm3-vocab.bin
 
 
-class _Release(BaseModel):
-    """A served model release: its id and the acoustic artifact hashes a worker must report executing."""
+class E2EModel(BaseModel):
+    """The served release (protocol v2): its id, the acoustic artifact hashes a worker must report executing,
+    and the LLM text decoder when drafting is configured."""
     model_config = ConfigDict(extra="forbid", frozen=True)
-    # Subclasses narrow `protocol`; declaring it first keeps every descriptor's serialized field order, which
-    # timing input identities (and so already cached timings) depend on.
-    protocol: str
+    # Field order is the serialized order, which timing input identities (and so cached timings) depend on.
+    protocol: Literal["babel-e2e-swarm-model-v2"]
     release: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
     checkpointSha256: str = Field(pattern=SHA)
     graphSha256: str = Field(pattern=SHA)
     sidecarSha256: str = Field(pattern=SHA)
     frontendSha256: str = Field(pattern=SHA)
     segmentationSha256: str = Field(pattern=SHA)
+    llm: LlmTextDecoder | None
 
     def identity(self) -> dict:
         return self.model_dump(include={"checkpointSha256", "graphSha256", "sidecarSha256",
@@ -93,15 +92,6 @@ class _Release(BaseModel):
                 "llm": False, "e2e": self.identity(),
                 "operations": self.operations(timing=True, drafting=drafting)}
 
-    def operations(self, *, timing: bool, drafting: bool) -> dict:
-        raise NotImplementedError
-
-
-class E2EModel(_Release):
-    """The current release (protocol v2): timing, and LLM drafting when ``llm`` is configured."""
-    protocol: Literal["babel-e2e-swarm-model-v2"]
-    llm: LlmTextDecoder | None
-
     def timing(self) -> E2EModel:
         """The descriptor of a timing-only worker of this release."""
         return self.model_copy(update={"llm": None})
@@ -112,27 +102,9 @@ class E2EModel(_Release):
                               **({"textDecoder": self.llm.model_dump()} if self.llm else {})}}
 
 
-class LegacyE2EModel(_Release):
-    """A protocol-v1 (CTC-text) release, served for timing only: drafting is never offered on it."""
-    protocol: Literal["babel-shared-e2e-webgpu-v1"]
-    decoderSha256: str = Field(pattern=SHA)  # e2e/decoder.json: the CTC decode its timing records bind
-
-    def operations(self, *, timing: bool, drafting: bool) -> dict:
-        return {"e2e-transcribe": {"ready": timing, "llm": False}, "e2e-draft": {"ready": False, "llm": True}}
-
-    def capability(self, *, drafting: bool) -> dict:
-        return {**super().capability(drafting=drafting), "resources": {"e2e/decoder.json": self.decoderSha256}}
-
-
-ReleaseModel = Annotated[E2EModel | LegacyE2EModel, Field(discriminator="protocol")]
-
-
-def serves(worker: E2EModel | LegacyE2EModel | None, operation: str, model: E2EModel | LegacyE2EModel) -> bool:
-    """Timing needs the release's acoustic identity; drafting also needs the current release's proved LLM
-    text decoder. A legacy (CTC-text) release is timing-only."""
-    if isinstance(model, LegacyE2EModel):
-        return operation == "e2e-transcribe" and worker == model
-    if not isinstance(worker, E2EModel):
+def serves(worker: E2EModel | None, operation: str, model: E2EModel) -> bool:
+    """Timing needs the release's acoustic identity; drafting also needs its proved LLM text decoder."""
+    if worker is None:
         return False
     if operation == "e2e-draft":
         return model.llm is not None and worker == model
@@ -200,7 +172,7 @@ class E2ETrackSpec(TrackSpec):
 
 
 class E2EPayload(E2EUpload):
-    e2eModel: ReleaseModel
+    e2eModel: E2EModel
     tracks: list[E2ETrackSpec] = Field(min_length=1, max_length=MAX_SPEAKER_LANES)
     timing: dict | None = None
     # A draft lease carries either Original audio or this task's earlier LLM row text (render only).
@@ -245,7 +217,7 @@ class E2ETaskBody(BaseModel):
     taskId: str = Field(min_length=1, max_length=256)
 
 
-def input_identity(task_id: str, tracks: list[E2ETrackSpec], model: E2EModel | LegacyE2EModel,
+def input_identity(task_id: str, tracks: list[E2ETrackSpec], model: E2EModel,
                    multi_peer: str | None = None) -> str:
     """The timing input identity: task, declared Original audio, model and, for 3+ lanes, the peer rule (one or two
     lanes serialize as earlier deployments did, so their cached timings stay valid)."""
@@ -271,7 +243,7 @@ def bind_to_timing(timed: list[E2ETrackSpec], uploaded: list[E2ETrackSpec],
             {t.fieldName: paths[by_lane[t.lane].fieldName] for t in timed})
 
 
-def _check_execution(models: dict, model: E2EModel | LegacyE2EModel, llm: bool) -> None:
+def _check_execution(models: dict, model: E2EModel, llm: bool) -> None:
     execution, e2e = models.get("execution"), models.get("e2e")
     if (models.get("release") != model.release or not isinstance(execution, dict)
             or execution.get("provider") != "webgpu" or execution.get("observedNeuralCpuFallback") is not False
@@ -283,7 +255,7 @@ def _check_execution(models: dict, model: E2EModel | LegacyE2EModel, llm: bool) 
         raise ValueError("shared E2E model identity differs")
     if llm:
         declared, ran = e2e.get("textDecoder"), execution.get("textDecoder")
-        if (not isinstance(model, E2EModel) or model.llm is None or not isinstance(declared, dict) or not isinstance(ran, dict)
+        if (model.llm is None or not isinstance(declared, dict) or not isinstance(ran, dict)
                 or declared.get("sha256") != model.llm.textDecoderSha256
                 or ran.get("declarationSha256") != model.llm.textDecoderSha256 or ran.get("provider") != "webgpu"
                 or type(ran.get("runs")) is not int or ran["runs"] < 0):
@@ -377,9 +349,7 @@ def validate_result(job, value: dict) -> E2ETiming | E2EDraftResult:
     if job.operation == "e2e-transcribe":
         result = E2ETiming.model_validate(value)
         _check_execution(result.models, model, llm=False)
-        # Legacy (v1) timing records bind its CTC decode configuration; current ones their own CTC timing decode.
-        _check_records(result, job, pipeline=TIMING_PIPELINE,
-                       decode_config=model.decoderSha256 if isinstance(model, LegacyE2EModel) else None)
+        _check_records(result, job, pipeline=TIMING_PIPELINE, decode_config=None)
         # Preserve declared Original identities for subsequent donor drafting, never the owner's bearer.
         result.accessToken = None
         result.models = {**result.models, "swarmInput": [track.model_dump() for track in job.payload.tracks],
@@ -387,7 +357,7 @@ def validate_result(job, value: dict) -> E2ETiming | E2EDraftResult:
         return result
     result = E2EDraftResult.model_validate(value)
     draft_text = result.draftText
-    if not isinstance(model, E2EModel) or model.llm is None:
+    if model.llm is None:
         raise ValueError("drafting is LLM row text of the current release only")
     _check_execution(draft_text.models, model, llm=True)
     _check_records(draft_text, job, pipeline=LLM_PIPELINE, decode_config=model.llm.textDecoderSha256)
@@ -426,11 +396,9 @@ def mount_routes(service, state, settings):
                                    response_model=E2ETiming, release_id=None, namespace="e2e-llm-v2")
     flights: dict[tuple[str, str], tuple[str, asyncio.Future]] = {}
 
-    # Discovery without a release pin (Gold < 0.4.2) is answered with the first ready of these: the legacy
-    # timing-only release (what those clients timed with), then the current release.
-    releases = [model for model in (settings.e2e_legacy_model, settings.e2e_model) if model is not None]
+    releases = [settings.e2e_model] if settings.e2e_model is not None else []
 
-    def admitted(request: Request, *, discovery=False) -> E2EModel | LegacyE2EModel | None:
+    def admitted(request: Request, *, discovery=False) -> E2EModel | None:
         """The release the request negotiated; None only for unpinned discovery."""
         if settings.e2e_model is None:
             raise HTTPException(503, "shared E2E is not configured on this coordinator")
@@ -442,12 +410,12 @@ def mount_routes(service, state, settings):
                 return model
         raise HTTPException(426, "negotiate a served shared E2E release before upload")
 
-    def idle_worker(operation: str, model: E2EModel | LegacyE2EModel) -> bool:
+    def idle_worker(operation: str, model: E2EModel) -> bool:
         state.prune()
         return any(worker.job_id is None and operation in worker.operations
                    and serves(worker.e2e_model, operation, model) for worker in state.workers.values())
 
-    def release_report(model: E2EModel | LegacyE2EModel) -> dict | None:
+    def release_report(model: E2EModel) -> dict | None:
         if idle_worker("e2e-transcribe", model):
             return model.capability(drafting=idle_worker("e2e-draft", model))
         return None
@@ -541,9 +509,6 @@ def mount_routes(service, state, settings):
     @service.post("/v1/e2e/draft")
     async def draft(request: Request):
         model, token = admitted(request), _access_token(request)
-        if isinstance(model, LegacyE2EModel):
-            raise E2EError(426, LLM_DRAFTING_REQUIRED, "Remote drafting uses only the LLM text model of release "
-                           f"{settings.e2e_model.release}. Update Gold Drafting to draft remotely.")
         multipart = request.headers.get("content-type", "").lower().startswith("multipart/form-data")
         if multipart:
             check_content_length(request, settings.max_request_bytes)
