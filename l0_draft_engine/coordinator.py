@@ -123,11 +123,8 @@ POSITIVE_ENV = {
 
 @dataclass(frozen=True)
 class CoordinatorSettings:
-    backend_urls: tuple[str, ...] = (
-        "http://127.0.0.1:18767",
-        "http://127.0.0.1:28767",
-        "http://127.0.0.1:38767",
-    )
+    # Official engines tried before the swarm; empty runs swarm-only.
+    backend_urls: tuple[str, ...] = ()
     max_track_bytes: int = 240 * 1024 * 1024
     max_request_bytes: int = 500 * 1024 * 1024
     max_inflight_requests: int = 8
@@ -154,7 +151,7 @@ class CoordinatorSettings:
     e2e_remote_key: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
-        if not self.backend_urls or not _http_urls(self.backend_urls):
+        if not _http_urls(self.backend_urls):
             raise ValueError("backend_urls must contain HTTP(S) base URLs")
         if self.max_track_bytes <= 0 or self.max_request_bytes <= 2 * self.max_track_bytes:
             raise ValueError("max_request_bytes must exceed two track limits")

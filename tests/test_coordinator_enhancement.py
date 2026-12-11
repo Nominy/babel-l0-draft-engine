@@ -201,6 +201,23 @@ async def test_round_trip_preserves_originals_and_protects_completed_status(tmp_
         assert (await complete(client, worker, leased, body)).status_code == 404
         assert_clean(app, job)
 
+@pytest.mark.anyio
+async def test_swarm_only_coordinator_serves_enhancement_from_a_volunteer_and_reports_its_own_health(tmp_path):
+    async with environment(tmp_path, backend_urls=()) as (app, client):
+        assert CoordinatorSettings(cache_dir=tmp_path / "cache").backend_urls == ()
+        health = (await client.get("/health")).json()
+        assert health["service"] == "coordinator" and health["backendsAvailable"] is False
+        worker = await register(client)
+        body = payload()
+        _, pending, job = await admitted(app, client, body=body)
+        leased = await lease(client, worker)
+        assert (await complete(client, worker, leased, body)).status_code == 200
+        response = await pending
+        assert response.status_code == 200
+        assert json.loads(multipart_result(response)["result"])["provider"] == "swarm"
+        assert_clean(app, job)
+
+
 def official_response(body, outputs=None, *, wrong_task=False):
     outputs = outputs or (wav(), wav())
     boundary = "official-enhancement-proof"
