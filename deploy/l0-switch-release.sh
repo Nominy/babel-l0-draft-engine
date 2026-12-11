@@ -23,7 +23,7 @@ U=babel-cdenoise-r2-coordinator.service
 D=/etc/systemd/system/babel-cdenoise-r2-coordinator.service.d
 LIVE=$D/zz-l0-replacement.conf
 RELEASES=/opt/babel/releases
-VENV=/opt/babel/releases/release-c-denoise-v3-2026-10-03-ready/coordinator-venv/bin/python
+VENV=/opt/babel/coordinator-venv/bin/python
 COORDINATOR=http://127.0.0.1:18770
 dropin() {  # $1 release dir, $2 control file name
   printf '[Service]\nWorkingDirectory=%s/backend\nExecStart=\nExecStart=%s %s/remote-service.py supervise %s/controls/%s\nKillMode=mixed\nTimeoutStopSec=960\n' \
