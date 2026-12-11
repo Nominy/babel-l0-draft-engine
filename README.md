@@ -15,7 +15,7 @@ Run it with `uvicorn l0_draft_engine.coordinator:app --host 127.0.0.1 --port 187
 
 ## Production
 
-The coordinator runs on `ethernetservers` as `babel-cdenoise-r2-coordinator.service` (loopback port 18770), started from an immutable release directory under `/opt/babel/releases/` through the drop-in `zz-l0-replacement.conf` and that release's `controls/*.json`. CI runs the tests and deploys nothing. Volunteers do all inference; any machine, including the home server, takes part only as a volunteer.
+The coordinator runs on `ethernetservers` as `babel-cdenoise-r2-coordinator.service` (loopback port 18770), started from an immutable release directory under `/opt/babel/releases/` through the drop-in `zz-l0-replacement.conf` and that release's `controls/*.json`. The live release `l0-swarm-20261211-r12` is this repository's `l0_draft_engine/` at `ed61f02`. CI runs the tests and deploys nothing. Volunteers do all inference; any machine, including the home server, takes part only as a volunteer.
 
 The timing cache lives in `/var/cache/babel-cdenoise-r2/timing` (rotating LRU, at most 4 GiB; `COORDINATOR_CACHE_DIR`, `COORDINATOR_CACHE_MAX_BYTES`). Preserve it across releases.
 
