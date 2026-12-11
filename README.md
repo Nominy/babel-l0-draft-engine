@@ -18,9 +18,9 @@ The finite owner deadline reserves up to the configured swarm queue-plus-lease d
 
 ### Production
 
-The coordinator runs on `ethernetservers` as `babel-cdenoise-r2-coordinator.service` (loopback port 18770). Release `/opt/babel/releases/l0-swarm-20261211-r11` is `main` at `febaa5d`. It is started by the drop-in `zz-l0-replacement.conf` through `controls/service-1211-r11.json`. CI runs the tests and deploys nothing.
+The coordinator runs on `ethernetservers` as `babel-cdenoise-r2-coordinator.service` (loopback port 18770). Release `/opt/babel/releases/l0-swarm-20261211-r11` is release r10 with `l0_draft_engine/coordinator.py` replaced by the one from `febaa5d`; its other files are r10's, and its `browser_engine.py` differs from `main` (the coordinator does not import it). It is started by the drop-in `zz-l0-replacement.conf` through `controls/service-1211-r11.json`. CI runs the tests and deploys nothing.
 
-Since 2026-12-11 the coordinator is swarm-only: `COORDINATOR_BACKEND_URLS` and `COORDINATOR_E2E_BACKEND_URLS` are empty, and volunteers do all inference. The official engines and their reverse tunnels are stopped and their scheduled tasks disabled. Any machine, including the home server, takes part only as a swarm volunteer. With no official engines, `/health` reports the coordinator itself; its `ok` covers only the legacy transcribe/draft operations, so read `swarm.workers` for denoise capacity.
+Since 2026-12-11 the coordinator is swarm-only: `COORDINATOR_BACKEND_URLS` and `COORDINATOR_E2E_BACKEND_URLS` are empty, and volunteers do all inference. The official engines and their reverse tunnels are stopped and their scheduled tasks disabled. Any machine, including the home server, takes part only as a swarm volunteer. With no official engines, `/health` reports the coordinator itself. Its `ok` covers only the legacy transcribe/draft operations, and `swarm.workers` counts registered volunteers of any kind, not denoise-capable ones; only a completed `/v1/enhance` request proves denoise capacity.
 
 ## Linux: Docker
 
